@@ -1,13 +1,19 @@
-/target/
-/dist/
+/Windows/target/
+/Windows/dist/
 
 # Local captures and development output
-/benchmarks/
-/reports/
+/Windows/benchmarks/
+/Windows/reports/
 *.pdb
 *.ilk
 
 # Editor and Windows metadata
-/.vs/
+/Windows/.vs/
 Thumbs.db
 Desktop.ini
+
+# macOS development output
+.DS_Store
+/macOS/.build/
+/macOS/.swiftpm/
+/macOS/dist/
