@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+default-members = ["apps/desktop"]
+members = [
+    "apps/desktop",
+    "crates/capture",
+    "crates/pin",
+    "crates/annotations",
+    "crates/output",
+]
+
+[profile.release]
+debug = false
+overflow-checks = false

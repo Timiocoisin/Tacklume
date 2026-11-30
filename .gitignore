@@ -1,0 +1,13 @@
+/target/
+/dist/
+
+# Local captures and development output
+/benchmarks/
+/reports/
+*.pdb
+*.ilk
+
+# Editor and Windows metadata
+/.vs/
+Thumbs.db
+Desktop.ini
