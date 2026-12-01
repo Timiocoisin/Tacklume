@@ -1,5 +1,7 @@
 //! Lightweight command history — no full-image snapshots.
 
+use std::collections::HashSet;
+
 use crate::doc::{AnnotationDocument, AnnotationObject};
 
 const DEFAULT_HISTORY_CAP: usize = 256;
@@ -11,6 +13,12 @@ pub enum Command {
         id: u64,
         removed: AnnotationObject,
         index: usize,
+    },
+    Erase(Vec<(usize, AnnotationObject)>),
+    Reorder {
+        id: u64,
+        before: usize,
+        after: usize,
     },
     Update {
         id: u64,
@@ -27,6 +35,8 @@ impl Command {
         match self {
             Command::Add(a) => a.approx_bytes(),
             Command::Remove { removed, .. } => removed.approx_bytes(),
+            Command::Reorder { .. } => std::mem::size_of::<Command>(),
+            Command::Erase(items) => items.iter().map(|(_, object)| object.approx_bytes()).sum(),
             Command::Update { before, after, .. } => before.approx_bytes() + after.approx_bytes(),
             Command::Clear { previous } => previous.iter().map(|a| a.approx_bytes()).sum(),
         }
@@ -57,7 +67,11 @@ impl History {
     }
 
     pub fn history_bytes(&self) -> usize {
-        self.undo.iter().chain(self.redo.iter()).map(|c| c.approx_bytes()).sum()
+        self.undo
+            .iter()
+            .chain(self.redo.iter())
+            .map(|c| c.approx_bytes())
+            .sum()
     }
 
     fn push_undo(&mut self, cmd: Command) {
@@ -80,6 +94,33 @@ impl History {
         doc.revision += 1;
         self.push_undo(Command::Remove { id, removed, index });
         Ok(())
+    }
+
+    pub fn erase(&mut self, doc: &mut AnnotationDocument, ids: &HashSet<u64>) -> bool {
+        let mut erased = Vec::new();
+        for index in (0..doc.annotations.len()).rev() {
+            if ids.contains(&doc.annotations[index].annotation_id) {
+                erased.push((index, doc.annotations.remove(index)));
+            }
+        }
+        if erased.is_empty() {
+            return false;
+        }
+        doc.revision += 1;
+        self.push_undo(Command::Erase(erased));
+        true
+    }
+
+    pub fn reorder(&mut self, doc: &mut AnnotationDocument, id: u64, after: usize) {
+        let Some(before) = doc.find_index(id) else {
+            return;
+        };
+        let after = after.min(doc.annotations.len() - 1);
+        if before != after {
+            move_object(doc, id, after);
+            doc.revision += 1;
+            self.push_undo(Command::Reorder { id, before, after });
+        }
     }
 
     pub fn update(
@@ -116,6 +157,17 @@ impl History {
                 doc.annotations.insert(i, removed.clone());
                 self.redo.push(Command::Remove { id, removed, index });
             }
+            Command::Erase(items) => {
+                for (index, object) in items.iter().rev() {
+                    doc.annotations
+                        .insert((*index).min(doc.annotations.len()), object.clone());
+                }
+                self.redo.push(Command::Erase(items));
+            }
+            Command::Reorder { id, before, after } => {
+                move_object(doc, id, before);
+                self.redo.push(Command::Reorder { id, before, after });
+            }
             Command::Update { id, before, after } => {
                 if let Some(i) = doc.find_index(id) {
                     doc.annotations[i] = before.clone();
@@ -144,6 +196,19 @@ impl History {
                 }
                 self.undo.push(Command::Remove { id, removed, index });
             }
+            Command::Erase(items) => {
+                let ids: HashSet<_> = items
+                    .iter()
+                    .map(|(_, object)| object.annotation_id)
+                    .collect();
+                doc.annotations
+                    .retain(|object| !ids.contains(&object.annotation_id));
+                self.undo.push(Command::Erase(items));
+            }
+            Command::Reorder { id, before, after } => {
+                move_object(doc, id, after);
+                self.undo.push(Command::Reorder { id, before, after });
+            }
             Command::Update { id, before, after } => {
                 if let Some(i) = doc.find_index(id) {
                     doc.annotations[i] = after.clone();
@@ -157,5 +222,13 @@ impl History {
         }
         doc.revision += 1;
         Ok(())
+    }
+}
+
+fn move_object(doc: &mut AnnotationDocument, id: u64, index: usize) {
+    if let Some(current) = doc.find_index(id) {
+        let object = doc.annotations.remove(current);
+        doc.annotations
+            .insert(index.min(doc.annotations.len()), object);
     }
 }

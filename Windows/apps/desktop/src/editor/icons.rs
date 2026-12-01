@@ -1,13 +1,14 @@
-use windows::Win32::Foundation::{COLORREF, POINT, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
 
-const PANEL: u32 = 0x00fdfdfd;
-const OUTLINE: u32 = 0x00eceae8;
-const HISTORY: u32 = 0x00f6f5f3;
-const INK: u32 = 0x0024201c;
-const BLUE: u32 = 0x00c46518;
-pub const PANEL_DIAMETER: i32 = 22;
-pub const ACCENT: u32 = 0x00ff9e94;
+use super::layout::{CANCEL, ERASER, FINISH, GROUP_STARTS, SERIAL};
+use super::soft_layer;
+use super::theme::ToolbarTheme;
+
+pub const PANEL_DIAMETER: i32 = ToolbarTheme::PANEL_RADIUS;
+pub const ACCENT: u32 = ToolbarTheme::ACCENT;
+const DANGER: u32 = ToolbarTheme::DANGER;
+const DANGER_HOVER: u32 = ToolbarTheme::DANGER_SOFT;
 
 pub(crate) unsafe fn rounded(
     dc: HDC,
@@ -37,8 +38,8 @@ pub(crate) unsafe fn rounded(
 }
 
 // All symbols use a common 24-unit grid and the same physical stroke.
-unsafe fn draw(dc: HDC, button: RECT, index: usize, dpi: u32, color: u32) {
-    let size = (18 * dpi as i32 + 48) / 96;
+unsafe fn draw(dc: HDC, button: RECT, index: usize, dpi: u32, color: u32, ellipse: bool) {
+    let size = (22 * dpi as i32 + 48) / 96;
     let left = (button.left + button.right - size) / 2;
     let top = (button.top + button.bottom - size) / 2;
     let point = |x: i32, y: i32| POINT {
@@ -68,126 +69,137 @@ unsafe fn draw(dc: HDC, button: RECT, index: usize, dpi: u32, color: u32) {
     };
     let pen = ExtCreatePen(
         PS_GEOMETRIC | PS_ENDCAP_ROUND | PS_JOIN_ROUND,
-        ((dpi * 7 + 192) / 384).max(1),
+        ((dpi * 2 + 48) / 96).max(1),
         &brush,
         None,
     );
     let old_pen = SelectObject(dc, pen.into());
     let old_brush = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    match index {
-        0 => {
-            let start = point(3, 5);
-            let end = point(21, 19);
-            let radius = (size / 6).max(1);
-            let _ = RoundRect(dc, start.x, start.y, end.x, end.y, radius, radius);
-        }
-        1 => rect(3, 5, 21, 19, true),
-        2 => path(&[(4, 19), (20, 5)]),
-        3 => {
-            path(&[(4, 19), (20, 5), (13, 5)]);
-            path(&[(20, 5), (20, 12)]);
-        }
-        4 => path(&[
-            (4, 20),
-            (5, 15),
-            (17, 3),
-            (21, 7),
-            (9, 19),
-            (4, 20),
-            (5, 15),
-            (9, 19),
-        ]),
-        5 => {
-            path(&[
-                (4, 16),
-                (7, 12),
-                (15, 4),
-                (20, 9),
-                (12, 17),
-                (7, 18),
-                (4, 16),
-            ]);
-            path(&[(4, 21), (20, 21)]);
-        }
-        6 => {
-            path(&[(4, 7), (4, 4), (20, 4), (20, 7)]);
-            path(&[(12, 4), (12, 20)]);
-            path(&[(8, 20), (16, 20)]);
-        }
-        7 | 8 => {
-            let brush = CreateSolidBrush(COLORREF(color));
-            let paint = |x, y, right, bottom| {
-                let a = point(x, y);
-                let b = point(right, bottom);
-                let _ = FillRect(
-                    dc,
-                    &RECT {
-                        left: a.x,
-                        top: a.y,
-                        right: b.x,
-                        bottom: b.y,
-                    },
-                    brush,
-                );
-            };
-            if index == 7 {
-                for (x, y) in [
-                    (4, 4),
-                    (10, 4),
-                    (16, 4),
-                    (4, 10),
-                    (16, 10),
-                    (4, 16),
-                    (10, 16),
-                    (16, 16),
-                ] {
-                    paint(x, y, x + 4, y + 4);
-                }
-            } else {
-                paint(4, 7, 20, 17);
+    if index == ERASER {
+        path(&[(3, 14), (13, 4), (21, 12), (13, 20), (9, 20), (3, 14)]);
+        path(&[(8, 9), (16, 17)]);
+        path(&[(13, 20), (22, 20)]);
+    } else if index == SERIAL {
+        let old = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        let tl = point(3, 3);
+        let br = point(21, 21);
+        let _ = Ellipse(dc, tl.x, tl.y, br.x, br.y);
+        SelectObject(dc, old);
+        path(&[(9, 10), (12, 7), (12, 17)]);
+        path(&[(9, 17), (15, 17)]);
+    } else {
+        let index = if index == 0 {
+            usize::from(ellipse)
+        } else {
+            index + usize::from(index < SERIAL)
+        };
+        match index {
+            0 => {
+                let start = point(3, 5);
+                let end = point(21, 19);
+                let radius = (size / 6).max(1);
+                let _ = RoundRect(dc, start.x, start.y, end.x, end.y, radius, radius);
             }
-            let _ = DeleteObject(brush.into());
+            1 => {
+                let solid = CreateSolidBrush(COLORREF(color));
+                let previous = SelectObject(dc, solid.into());
+                rect(4, 4, 20, 20, true);
+                SelectObject(dc, previous);
+                let _ = DeleteObject(solid.into());
+            }
+            2 => path(&[(6, 12), (18, 12)]),
+            3 => {
+                path(&[(7, 17), (17, 7), (10, 7)]);
+                path(&[(17, 7), (17, 14)]);
+            }
+            4 => path(&[
+                (4, 20),
+                (5, 15),
+                (17, 3),
+                (21, 7),
+                (9, 19),
+                (4, 20),
+                (5, 15),
+                (9, 19),
+            ]),
+            5 => {
+                path(&[
+                    (4, 16),
+                    (7, 12),
+                    (15, 4),
+                    (20, 9),
+                    (12, 17),
+                    (7, 18),
+                    (4, 16),
+                ]);
+                path(&[(4, 21), (20, 21)]);
+            }
+            6 => {
+                path(&[(4, 7), (4, 4), (20, 4), (20, 7)]);
+                path(&[(12, 4), (12, 20)]);
+                path(&[(8, 20), (16, 20)]);
+            }
+            7 => {
+                rect(3, 3, 21, 21, false);
+                for step in [9, 15] {
+                    path(&[(step, 3), (step, 21)]);
+                    path(&[(3, step), (21, step)]);
+                }
+            }
+            9 | 10 => {
+                let flip = |x| if index == 9 { x } else { 24 - x };
+                path(&[(flip(4), 11), (flip(9), 6)]);
+                path(&[(flip(4), 11), (flip(9), 16)]);
+                path(&[
+                    (flip(4), 11),
+                    (flip(16), 11),
+                    (flip(19), 13),
+                    (flip(20), 16),
+                    (flip(19), 19),
+                    (flip(16), 20),
+                ]);
+            }
+            11 => {
+                path(&[
+                    (10, 3),
+                    (20, 13),
+                    (15, 13),
+                    (12, 18),
+                    (6, 12),
+                    (11, 9),
+                    (10, 3),
+                ]);
+                path(&[(9, 15), (3, 21)]);
+            }
+            12 => {
+                rect(8, 8, 21, 21, false);
+                path(&[(16, 4), (4, 4), (4, 16)]);
+            }
+            13 => {
+                path(&[(12, 3), (12, 15), (8, 11)]);
+                path(&[(12, 15), (16, 11)]);
+                path(&[(4, 15), (4, 21), (20, 21), (20, 15)]);
+            }
+            14 => {
+                rect(5, 3, 19, 21, false);
+                path(&[(12, 7), (12, 17)]);
+                path(&[(9, 14), (12, 17), (15, 14)]);
+            }
+            15 => {
+                path(&[(7, 4), (4, 4), (4, 7)]);
+                path(&[(17, 4), (20, 4), (20, 7)]);
+                path(&[(4, 17), (4, 20), (7, 20)]);
+                path(&[(20, 17), (20, 20), (17, 20)]);
+                path(&[(8, 16), (12, 7), (16, 16)]);
+                path(&[(10, 13), (14, 13)]);
+            }
+            16 => {
+                path(&[(6, 6), (18, 18)]);
+                path(&[(18, 6), (6, 18)]);
+            }
+            17 => path(&[(4, 12), (9, 17), (20, 6)]),
+            _ => {}
         }
-        9 | 10 => {
-            let flip = |x| if index == 9 { x } else { 24 - x };
-            path(&[(flip(4), 11), (flip(9), 6)]);
-            path(&[(flip(4), 11), (flip(9), 16)]);
-            path(&[
-                (flip(4), 11),
-                (flip(16), 11),
-                (flip(19), 13),
-                (flip(20), 16),
-                (flip(19), 19),
-                (flip(16), 20),
-            ]);
-        }
-        11 => {
-            path(&[
-                (10, 3),
-                (20, 13),
-                (15, 13),
-                (12, 18),
-                (6, 12),
-                (11, 9),
-                (10, 3),
-            ]);
-            path(&[(9, 15), (3, 21)]);
-        }
-        12 => {
-            rect(8, 8, 21, 21, false);
-            path(&[(16, 4), (4, 4), (4, 16)]);
-        }
-        13 => {
-            path(&[(12, 3), (12, 15), (8, 11)]);
-            path(&[(12, 15), (16, 11)]);
-            path(&[(4, 15), (4, 21), (20, 21), (20, 15)]);
-        }
-        14 => {
-            path(&[(6, 6), (18, 18)]);
-            path(&[(18, 6), (6, 18)]);
-        }
-        15 => path(&[(4, 12), (9, 17), (20, 6)]),
-        _ => {}
     }
     SelectObject(dc, old_brush);
     SelectObject(dc, old_pen);
@@ -197,62 +209,46 @@ unsafe fn draw(dc: HDC, button: RECT, index: usize, dpi: u32, color: u32) {
 #[derive(Default)]
 pub struct ButtonState {
     pub active: Option<usize>,
+    pub ellipse: bool,
     pub hover: Option<usize>,
     pub pressed: Option<usize>,
 }
 
-pub unsafe fn paint(dc: HDC, viewport: RECT, buttons: &[RECT], dpi: u32, state: ButtonState) {
-    const ZOOM: i32 = 3;
+/// Soft-edge Fluent main toolbar (layered + box-filter AA).
+pub unsafe fn paint(hwnd: HWND, viewport: RECT, buttons: &[RECT], dpi: u32, state: ButtonState) {
+    const ZOOM: i32 = 4;
     let width = viewport.right - viewport.left;
     let height = viewport.bottom - viewport.top;
-    if width <= 0 || height <= 0 {
-        return;
-    }
-    let buffer = CreateCompatibleDC(Some(dc));
-    if buffer.0.is_null() {
-        paint_at_scale(dc, viewport, buttons, dpi, &state, 1);
-        return;
-    }
-    let bitmap = CreateCompatibleBitmap(dc, width * ZOOM, height * ZOOM);
-    if bitmap.0.is_null() {
-        let _ = DeleteDC(buffer);
-        paint_at_scale(dc, viewport, buttons, dpi, &state, 1);
-        return;
-    }
-
-    let previous = SelectObject(buffer, bitmap.into());
-    paint_at_scale(buffer, viewport, buttons, dpi, &state, ZOOM);
-    let previous_mode = SetStretchBltMode(dc, HALFTONE);
-    let _ = SetBrushOrgEx(dc, 0, 0, None);
-    let _ = StretchBlt(
-        dc,
-        0,
-        0,
+    let radius = f64::from(crate::editor::layout::scale(PANEL_DIAMETER, dpi)) * 0.5;
+    soft_layer::present_layered(
+        hwnd,
         width,
         height,
-        Some(buffer),
+        radius,
+        ZOOM,
+        ToolbarTheme::PANEL,
         0,
-        0,
-        width * ZOOM,
-        height * ZOOM,
-        SRCCOPY,
+        |dc, zoom| {
+            paint_at_scale(dc, buttons, dpi, &state, zoom);
+        },
+        None,
     );
-    if previous_mode != 0 {
-        SetStretchBltMode(dc, STRETCH_BLT_MODE(previous_mode));
-    }
-    SelectObject(buffer, previous);
-    let _ = DeleteObject(bitmap.into());
-    let _ = DeleteDC(buffer);
 }
 
-unsafe fn paint_at_scale(
-    dc: HDC,
-    viewport: RECT,
-    buttons: &[RECT],
-    dpi: u32,
-    state: &ButtonState,
-    zoom: i32,
-) {
+/// Direct DC paint for PrintWindow / tests (no soft window edges).
+pub unsafe fn paint_to_dc(dc: HDC, viewport: RECT, buttons: &[RECT], dpi: u32, state: ButtonState) {
+    rounded(
+        dc,
+        viewport,
+        crate::editor::layout::scale(PANEL_DIAMETER, dpi),
+        ToolbarTheme::PANEL,
+        ToolbarTheme::PANEL,
+        1,
+    );
+    paint_at_scale(dc, buttons, dpi, &state, 1);
+}
+
+unsafe fn paint_at_scale(dc: HDC, buttons: &[RECT], dpi: u32, state: &ButtonState, zoom: i32) {
     let dip = |v| crate::editor::layout::scale(v, dpi);
     let screen = |r: RECT| RECT {
         left: r.left * zoom,
@@ -261,50 +257,68 @@ unsafe fn paint_at_scale(
         bottom: r.bottom * zoom,
     };
     let surface =
-        |r, radius, fill, edge| rounded(dc, screen(r), dip(radius) * zoom, fill, edge, zoom);
-    let inset = |r: RECT, horizontal, vertical| RECT {
-        left: r.left + horizontal,
-        right: r.right - horizontal,
-        top: r.top + vertical,
-        bottom: r.bottom - vertical,
-    };
-    let brush = CreateSolidBrush(COLORREF(OUTLINE));
-    let _ = FillRect(dc, &screen(viewport), brush);
-    let _ = DeleteObject(brush.into());
-    surface(viewport, PANEL_DIAMETER, PANEL, OUTLINE);
-
-    if let (Some(undo), Some(redo)) = (buttons.get(9), buttons.get(10)) {
-        if undo.top == redo.top {
-            let group = RECT {
-                right: redo.right,
-                ..*undo
-            };
-            surface(inset(group, 0, dip(3)), 13, HISTORY, HISTORY);
-        } else {
-            for button in [undo, redo] {
-                surface(inset(*button, 0, dip(3)), 13, HISTORY, HISTORY);
+        |r, radius, fill, edge| rounded(dc, screen(r), dip(radius) * zoom, fill, edge, zoom.max(1));
+    // The layered surface supplies the entire outer face and alpha edge.
+    // Only paint internal dividers and controls into it.
+    for start in GROUP_STARTS {
+        let previous = buttons[..start.min(buttons.len())]
+            .iter()
+            .rev()
+            .find(|rect| rect.left < rect.right);
+        if let (Some(previous), Some(next)) = (previous, buttons.get(start)) {
+            if previous.top != next.top || next.left <= previous.right {
+                continue;
             }
+            let x = (previous.right + next.left) / 2;
+            let center = (previous.top + previous.bottom) / 2;
+            let line = RECT {
+                left: x,
+                right: x + dip(1).max(1),
+                top: center - dip(10),
+                bottom: center + dip(10),
+            };
+            let brush = CreateSolidBrush(COLORREF(ToolbarTheme::DIVIDER));
+            let _ = FillRect(dc, &screen(line), brush);
+            let _ = DeleteObject(brush.into());
         }
     }
 
     for (index, &button) in buttons.iter().enumerate() {
+        if button.left == button.right {
+            continue;
+        }
         let active = state.active == Some(index);
         let hover = state.hover == Some(index);
         let pressed = state.pressed == Some(index);
-        let face = inset(button, dip(1), dip(2));
-        let (fill, edge, ink) = match (index, active, hover, pressed) {
-            (15, _, _, true) => (0x00f4d6bc, 0x00f4d6bc, BLUE),
-            (15, _, true, _) => (0x00ffeadd, 0x00ffeadd, BLUE),
-            (15, _, _, _) => (0x00fff2e9, 0x00fff2e9, BLUE),
-            (_, true, _, _) => (0x00ffe9d7, 0x00ffe9d7, BLUE),
-            (14, _, true, _) => (0x00efebfc, 0x00efebfc, 0x00573da7),
-            (_, _, _, true) => (0x00eceae7, 0x00eceae7, INK),
-            (_, _, true, _) => (0x00f3f2f0, 0x00f3f2f0, INK),
-            _ => (0, 0, INK),
+        let (fill, ink) = match (index, active, hover, pressed) {
+            (FINISH, _, _, true) => (ToolbarTheme::PRESSED, ToolbarTheme::BLUE),
+            (FINISH, _, true, _) => (ToolbarTheme::PRESSED, ToolbarTheme::BLUE),
+            (FINISH, _, _, _) => (ToolbarTheme::SELECTED, ToolbarTheme::BLUE),
+            (CANCEL, _, true, _) | (CANCEL, _, _, true) => (DANGER_HOVER, DANGER),
+            (CANCEL, _, _, _) => (0, DANGER),
+            (_, true, _, true) => (ToolbarTheme::PRESSED, ToolbarTheme::BLUE),
+            (_, true, _, _) => (ToolbarTheme::SELECTED, ToolbarTheme::BLUE),
+            (_, _, _, true) => (ToolbarTheme::PRESSED, ToolbarTheme::INK),
+            (_, _, true, _) => (ToolbarTheme::HOVER, ToolbarTheme::INK),
+            _ => (0, ToolbarTheme::INK),
         };
         if fill != 0 {
-            surface(face, 13, fill, edge);
+            // Inset face keeps highlight from colliding with the pill outline.
+            let face = RECT {
+                left: button.left + dip(2),
+                top: button.top + dip(2),
+                right: button.right - dip(2),
+                bottom: button.bottom - dip(2),
+            };
+            surface(face, ToolbarTheme::BUTTON_RADIUS, fill, fill);
         }
-        draw(dc, screen(button), index, dpi * zoom as u32, ink);
+        draw(
+            dc,
+            screen(button),
+            index,
+            dpi * zoom as u32,
+            ink,
+            state.ellipse,
+        );
     }
 }

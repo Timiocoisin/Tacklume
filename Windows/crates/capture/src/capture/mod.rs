@@ -1,12 +1,12 @@
 //! DXGI Desktop Duplication → per-output frozen GPU textures (fresh each session).
 
 use windows::core::Interface;
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{HMODULE, HWND};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_RENDER_TARGET,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION, DXGI_SAMPLE_DESC,
@@ -39,9 +39,11 @@ pub struct FrozenOutput {
 
 pub struct DxgiCapture {
     factory: Option<IDXGIFactory1>,
-    /// Warm device cache keyed by adapter index (lifecycle I2/I3).
-    devices: Vec<(ID3D11Device, ID3D11DeviceContext)>,
+    /// Warm device cache indexed by adapter index (lifecycle I2/I3).
+    devices: Vec<Option<(ID3D11Device, ID3D11DeviceContext)>>,
     pub last_meta: Vec<SnapshotMeta>,
+    /// Wall time of the most recent freeze, including monitor enumeration.
+    pub last_freeze_ms: f64,
 }
 
 impl Default for DxgiCapture {
@@ -50,6 +52,7 @@ impl Default for DxgiCapture {
             factory: None,
             devices: Vec::new(),
             last_meta: Vec::new(),
+            last_freeze_ms: 0.0,
         }
     }
 }
@@ -57,9 +60,8 @@ impl Default for DxgiCapture {
 impl DxgiCapture {
     pub fn ensure_factory(&mut self) -> Result<(), String> {
         if self.factory.is_none() {
-            let f: IDXGIFactory1 = unsafe {
-                CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?
-            };
+            let f: IDXGIFactory1 =
+                unsafe { CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))? };
             self.factory = Some(f);
         }
         Ok(())
@@ -68,28 +70,102 @@ impl DxgiCapture {
     pub fn drop_devices(&mut self) {
         self.devices.clear();
         self.factory = None;
+        crate::overlay::reset_device_cache();
     }
 
     /// Fresh freeze for overlay — NEVER returns PoC-03.1 CPU static-cache.
     pub fn freeze_all_fresh(&mut self) -> Result<Vec<FrozenOutput>, String> {
-        self.freeze_fresh(false)
+        self.fresh_with_recovery(false)
     }
 
     // Benchmark one captured output without changing the desktop topology.
     pub fn freeze_primary_fresh(&mut self) -> Result<Vec<FrozenOutput>, String> {
-        self.freeze_fresh(true)
+        self.fresh_with_recovery(true)
+    }
+
+    /// Release deferred GPU work so per-capture textures are freed even when the
+    /// device itself stays warm for the next hotkey.
+    pub fn flush(&self) {
+        for pair in self.devices.iter().flatten() {
+            let (device, context) = pair;
+            unsafe {
+                context.ClearState();
+                context.Flush();
+            }
+            // Tell the driver the app is idle so per-device caches (often 4K
+            // sized) are released while the device itself stays warm.
+            if let Ok(dxgi) = device.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice>() {
+                if let Ok(trim) =
+                    dxgi.cast::<windows::Win32::Graphics::Dxgi::IDXGIDevice3>()
+                {
+                    unsafe { trim.Trim() };
+                }
+            }
+        }
+        // Direct2D caches allocations inside its device; dropping the cached
+        // device after each session returns those chunks to the heap while the
+        // (much more expensive) factories and D3D device stay warm.
+        crate::overlay::reset_device_cache();
+    }
+
+    /// Whether a device is currently resident.
+    pub fn is_warm(&self) -> bool {
+        self.devices.iter().any(Option::is_some)
+    }
+
+    /// Create the DXGI factory and the first output-bearing adapter's device
+    /// before the first hotkey, so a cold process does not pay that inside the
+    /// capture. Adapters without outputs are skipped: creating their device was
+    /// costing ~100 ms on every capture after an idle drop.
+    pub fn prewarm(&mut self) {
+        if self.ensure_factory().is_err() || self.is_warm() {
+            return;
+        }
+        let Some(factory) = self.factory.as_ref() else {
+            return;
+        };
+        for index in 0..8u32 {
+            let Ok(adapter) = (unsafe { factory.EnumAdapters1(index) }) else {
+                return;
+            };
+            if unsafe { adapter.EnumOutputs(0) }.is_err() {
+                continue;
+            }
+            if let Ok(pair) = create_device(&adapter) {
+                let slot = index as usize;
+                if self.devices.len() <= slot {
+                    self.devices.resize_with(slot + 1, || None);
+                }
+                self.devices[slot] = Some(pair);
+            }
+            return;
+        }
+    }
+
+    /// A driver reset / sleep cycle invalidates the cached device; rebuild once
+    /// instead of failing the first capture after a long idle.
+    fn fresh_with_recovery(&mut self, primary_only: bool) -> Result<Vec<FrozenOutput>, String> {
+        match self.freeze_fresh(primary_only) {
+            Err(error) if device_lost(&error) => {
+                self.drop_devices();
+                self.prewarm();
+                self.freeze_fresh(primary_only)
+            }
+            result => result,
+        }
     }
 
     fn freeze_fresh(&mut self, primary_only: bool) -> Result<Vec<FrozenOutput>, String> {
+        let freeze_start = qpc();
         self.ensure_factory()?;
         let factory = self.factory.as_ref().unwrap();
         let mons = enumerate_monitors();
+        let prep_ms = qpc_ms(freeze_start, qpc(), qpc_freq());
         self.last_meta.clear();
 
         let mut outputs = Vec::new();
         let mut adapter_idx = 0u32;
         let mut out_index = 0usize;
-        let mut device_slot = 0usize;
 
         loop {
             let adapter: IDXGIAdapter1 = match unsafe { factory.EnumAdapters1(adapter_idx) } {
@@ -98,15 +174,9 @@ impl DxgiCapture {
             };
             adapter_idx += 1;
 
-            let (device, context) = if let Some(d) = self.devices.get(device_slot) {
-                (d.0.clone(), d.1.clone())
-            } else {
-                let pair = create_device(&adapter)?;
-                self.devices.push(pair.clone());
-                pair
-            };
-            device_slot += 1;
-
+            // Create the device only when this adapter actually has a captured
+            // output; otherwise an idle iGPU costs a full device creation.
+            let mut adapter_device: Option<(ID3D11Device, ID3D11DeviceContext)> = None;
             let mut output_idx = 0u32;
             loop {
                 let output: IDXGIOutput = match unsafe { adapter.EnumOutputs(output_idx) } {
@@ -116,42 +186,64 @@ impl DxgiCapture {
                 output_idx += 1;
                 let output1: IDXGIOutput1 = output.cast().map_err(|e| e.to_string())?;
                 let desc = unsafe { output1.GetDesc().map_err(|e| e.to_string())? };
-                if primary_only && !mons.iter().any(|mon| mon.is_primary && mon.hmonitor == desc.Monitor) {
+                if primary_only
+                    && !mons
+                        .iter()
+                        .any(|mon| mon.is_primary && mon.hmonitor == desc.Monitor)
+                {
                     continue;
                 }
+                if adapter_device.is_none() {
+                    let slot = adapter_idx as usize - 1;
+                    if self.devices.len() <= slot {
+                        self.devices.resize_with(slot + 1, || None);
+                    }
+                    let pair = match &self.devices[slot] {
+                        Some(existing) => (existing.0.clone(), existing.1.clone()),
+                        None => {
+                            let pair = create_device(&adapter)?;
+                            self.devices[slot] = Some(pair.clone());
+                            pair
+                        }
+                    };
+                    adapter_device = Some(pair);
+                }
+                let (device, context) = adapter_device.as_ref().expect("adapter device");
                 let mut meta = SnapshotMeta::begin_request();
+                let freq = qpc_freq();
 
+                let dup_start = qpc();
                 let duplication = unsafe {
                     output1
-                        .DuplicateOutput(&device)
+                        .DuplicateOutput(device)
                         .map_err(|e| format!("DuplicateOutput: {e}"))?
                 };
+                let dup_ms = qpc_ms(dup_start, qpc(), freq);
 
-                nudge_desktop();
-                let (tex, acq_qpc, copy_qpc, frame_info) =
-                    match acquire_freeze(&duplication, &device, &context, 30) {
-                        Ok(v) => v,
-                        Err(e) if e.contains("WAIT_TIMEOUT") => {
-                            nudge_desktop();
-                            acquire_freeze(&duplication, &device, &context, 120)
-                                .or_else(|_| {
-                                    nudge_desktop();
-                                    acquire_freeze(&duplication, &device, &context, 400)
-                                })
-                                .map_err(|e2| format!("freeze fail: {e2}"))?
-                        }
-                        Err(e) if e.contains("ACCESS_LOST") => {
-                            meta.source = SnapshotSource::RecoveredAcquire;
-                            let duplication = unsafe {
-                                output1
-                                    .DuplicateOutput(&device)
-                                    .map_err(|e| format!("re-dup: {e}"))?
-                            };
-                            nudge_desktop();
-                            acquire_freeze(&duplication, &device, &context, 400)?
-                        }
-                        Err(e) => return Err(e),
-                    };
+                let acquire_start = qpc();
+                let mut first = acquire_freeze(&duplication, device, context, 0);
+                if matches!(&first, Err(error) if error.contains("WAIT_TIMEOUT")) {
+                    // Fresh duplication on a static desktop: force one composition
+                    // and give the compositor a moment to deliver a real frame.
+                    let _nudge = nudge_desktop();
+                    first = acquire_freeze(&duplication, device, context, 120)
+                        .or_else(|_| acquire_freeze(&duplication, device, context, 400));
+                }
+                let (tex, acq_qpc, copy_qpc, frame_info) = match first {
+                    Ok(v) => v,
+                    Err(e) if e.contains("ACCESS_LOST") => {
+                        meta.source = SnapshotSource::RecoveredAcquire;
+                        let duplication = unsafe {
+                            output1
+                                .DuplicateOutput(device)
+                                .map_err(|e| format!("re-dup: {e}"))?
+                        };
+                        let _nudge = nudge_desktop();
+                        acquire_freeze(&duplication, device, context, 400)?
+                    }
+                    Err(e) => return Err(e),
+                };
+                let acquire_ms = qpc_ms(acquire_start, qpc(), freq);
 
                 // Frame already released inside acquire_freeze; drop session.
                 drop(duplication);
@@ -166,8 +258,9 @@ impl DxgiCapture {
                 meta.frame_acquired_qpc = acq_qpc;
                 meta.copied_to_freeze_qpc = copy_qpc;
                 meta.source = SnapshotSource::FreshAcquire;
-                meta.notes = format!("output={out_index}");
-                let freq = qpc_freq();
+                meta.notes = format!(
+                    "output={out_index} prep_ms={prep_ms:.1} dup_ms={dup_ms:.1} acq_ms={acquire_ms:.1}"
+                );
                 meta.age_at_request_ms = qpc_ms(meta.request_qpc, acq_qpc, freq);
                 self.last_meta.push(meta);
 
@@ -211,12 +304,12 @@ impl DxgiCapture {
 
         // Sort primary-first like monitors.
         outputs.sort_by(|a, b| {
-            let ap = mons
-                .iter()
-                .any(|m| m.is_primary && m.rect.left == a.desktop.left && m.rect.top == a.desktop.top);
-            let bp = mons
-                .iter()
-                .any(|m| m.is_primary && m.rect.left == b.desktop.left && m.rect.top == b.desktop.top);
+            let ap = mons.iter().any(|m| {
+                m.is_primary && m.rect.left == a.desktop.left && m.rect.top == a.desktop.top
+            });
+            let bp = mons.iter().any(|m| {
+                m.is_primary && m.rect.left == b.desktop.left && m.rect.top == b.desktop.top
+            });
             match (ap, bp) {
                 (true, false) => std::cmp::Ordering::Less,
                 (false, true) => std::cmp::Ordering::Greater,
@@ -226,13 +319,19 @@ impl DxgiCapture {
         for (i, o) in outputs.iter_mut().enumerate() {
             o.index = i;
         }
+        self.last_freeze_ms = qpc_ms(freeze_start, qpc(), qpc_freq());
         Ok(outputs)
     }
 }
 
-fn create_device(
-    adapter: &IDXGIAdapter1,
-) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
+fn device_lost(error: &str) -> bool {
+    error.contains("DEVICE_REMOVED")
+        || error.contains("DEVICE_RESET")
+        || error.contains("0x887A0005")
+        || error.contains("0x887A0006")
+}
+
+fn create_device(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11DeviceContext), String> {
     let mut device = None;
     let mut context = None;
     let mut level = D3D_FEATURE_LEVEL_11_0;
@@ -250,10 +349,7 @@ fn create_device(
         )
         .map_err(|e| format!("D3D11CreateDevice: {e}"))?;
     }
-    Ok((
-        device.ok_or("null device")?,
-        context.ok_or("null context")?,
-    ))
+    Ok((device.ok_or("null device")?, context.ok_or("null context")?))
 }
 
 fn create_freeze_tex(device: &ID3D11Device, w: u32, h: u32) -> Result<ID3D11Texture2D, String> {
@@ -287,64 +383,104 @@ fn acquire_freeze(
     context: &ID3D11DeviceContext,
     timeout_ms: u32,
 ) -> Result<(ID3D11Texture2D, i64, i64, DXGI_OUTDUPL_FRAME_INFO), String> {
-    let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
-    let mut resource: Option<IDXGIResource> = None;
-    let hr = unsafe { dup.AcquireNextFrame(timeout_ms, &mut info, &mut resource) };
-    if let Err(e) = hr {
-        let code = e.code().0;
-        if code == DXGI_ERROR_WAIT_TIMEOUT.0 {
-            return Err("WAIT_TIMEOUT".into());
+    let mut timeout = timeout_ms;
+    // A mouse-only update carries no desktop image (`AccumulatedFrames == 0`);
+    // copying it yields a black texture and an expensive GDI fallback later.
+    // Nudge the compositor and take the next frame instead. The guard stays
+    // alive across the retry so the composed frame actually contains content.
+    let mut _nudge: Option<Nudge> = None;
+    for attempt in 0..3u32 {
+        let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut resource: Option<IDXGIResource> = None;
+        let hr = unsafe { dup.AcquireNextFrame(timeout, &mut info, &mut resource) };
+        if let Err(e) = hr {
+            let code = e.code().0;
+            if code == DXGI_ERROR_WAIT_TIMEOUT.0 {
+                return Err("WAIT_TIMEOUT".into());
+            }
+            if code == DXGI_ERROR_ACCESS_LOST.0 {
+                return Err("ACCESS_LOST".into());
+            }
+            return Err(format!("AcquireNextFrame: {e}"));
         }
-        if code == DXGI_ERROR_ACCESS_LOST.0 {
-            return Err("ACCESS_LOST".into());
+        if info.AccumulatedFrames == 0 && attempt < 2 {
+            unsafe {
+                let _ = dup.ReleaseFrame();
+            }
+            _nudge = Some(nudge_desktop());
+            timeout = 120;
+            continue;
         }
-        return Err(format!("AcquireNextFrame: {e}"));
+        let acq_qpc = qpc();
+        let resource = resource.ok_or("null resource")?;
+        let src: ID3D11Texture2D = resource.cast().map_err(|e| e.to_string())?;
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src.GetDesc(&mut desc) };
+        let freeze = create_freeze_tex(device, desc.Width, desc.Height)?;
+        let t_copy = qpc();
+        unsafe {
+            context.CopyResource(&freeze, &src);
+            // Submit the copy. Flush is not a completion fence; staging Map synchronizes reads.
+            context.Flush();
+            dup.ReleaseFrame()
+                .map_err(|e| format!("ReleaseFrame: {e}"))?;
+        }
+        let copy_qpc = qpc();
+        return Ok((freeze, acq_qpc, copy_qpc, info));
     }
-    let acq_qpc = qpc();
-    let resource = resource.ok_or("null resource")?;
-    let src: ID3D11Texture2D = resource.cast().map_err(|e| e.to_string())?;
-    let mut desc = D3D11_TEXTURE2D_DESC::default();
-    unsafe { src.GetDesc(&mut desc) };
-    let freeze = create_freeze_tex(device, desc.Width, desc.Height)?;
-    let t_copy = qpc();
-    unsafe {
-        context.CopyResource(&freeze, &src);
-        // Submit the copy. Flush is not a completion fence; staging Map synchronizes reads.
-        context.Flush();
-        dup.ReleaseFrame()
-            .map_err(|e| format!("ReleaseFrame: {e}"))?;
-    }
-    let copy_qpc = qpc();
-    Ok((freeze, acq_qpc, copy_qpc, info))
+    Err("no desktop frame with content".into())
 }
 
-fn nudge_desktop() {
+/// Keeps the transparent nudge window alive until the frame is acquired.
+struct Nudge(HWND);
+
+impl Drop for Nudge {
+    fn drop(&mut self) {
+        if self.0.0.is_null() {
+            return;
+        }
+        unsafe {
+            use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, ShowWindow, SW_HIDE};
+            let _ = ShowWindow(self.0, SW_HIDE);
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
+fn nudge_desktop() -> Nudge {
     use windows::core::PCWSTR;
+    use windows::Win32::Foundation::COLORREF;
+    use windows::Win32::Graphics::Dwm::DwmFlush;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CreateWindowExW, SetLayeredWindowAttributes, ShowWindow, LWA_ALPHA, SW_SHOWNOACTIVATE,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     unsafe {
         let hmod = GetModuleHandleW(None).ok();
-        if let Ok(hwnd) = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+        // A zero-alpha 1×1 topmost window changes the composition without
+        // altering any visible pixel, so DXGI delivers a real frame instead of
+        // a mouse-only one. One flush is enough; the guard hides it after use.
+        let Ok(hwnd) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE,
             windows::core::w!("STATIC"),
             PCWSTR::null(),
             WS_POPUP,
-            -32000,
-            -32000,
+            0,
+            0,
             1,
             1,
             None,
             None,
             hmod.map(|h| h.into()),
             None,
-        ) {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = ShowWindow(hwnd, SW_HIDE);
-            let _ = DestroyWindow(hwnd);
-        }
+        ) else {
+            return Nudge(HWND::default());
+        };
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = DwmFlush();
+        Nudge(hwnd)
     }
 }
 

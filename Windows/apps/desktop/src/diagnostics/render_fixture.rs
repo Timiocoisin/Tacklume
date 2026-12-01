@@ -92,6 +92,9 @@ pub fn write_fixture(out: &Path, args: &HashMap<String, String>) -> Result<(), S
             font_family: "Microsoft YaHei UI".into(),
             font_size,
             font_weight: 400,
+            italic: false,
+            outline: false,
+            background: None,
             text_color: [20, 55, 230, 220],
             text_bounds: object.geometry.clone(),
         });
@@ -102,7 +105,8 @@ pub fn write_fixture(out: &Path, args: &HashMap<String, String>) -> Result<(), S
     mosaic.mosaic = Some(MosaicProps {
         region: mosaic.geometry.clone(),
         block_size: 8,
-        processing_mode: "pixelate".into(),
+        effect: Default::default(),
+        blur_radius: 8,
     });
     doc.annotations.push(mosaic);
     let mut block = shape(Tool::SolidBlock, 218.0, 180.0, 248.0, 228.0);

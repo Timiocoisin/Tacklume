@@ -3,6 +3,7 @@
 #![cfg_attr(feature = "desktop-release", windows_subsystem = "windows")]
 
 mod app;
+mod config;
 mod diagnostics;
 mod editor;
 mod encode_worker;
@@ -76,6 +77,7 @@ fn main() -> ExitCode {
         "interactive"
             | "auto-bench"
             | "auto-copy"
+            | "idle-first"
             | "idle-hold"
             | "stress"
             | "pixel-check"
@@ -91,7 +93,7 @@ fn main() -> ExitCode {
 
     if mode == "help" || map.contains_key("help") {
         eprintln!(
-            "Tacklume --mode interactive|auto-bench|auto-copy|idle-hold|stress|pixel-check|render-fixture \\\n  --lifecycle S0|S1|S2|S3|S4 --out DIR --n N --hold-ms MS --primary-only (auto-bench)"
+            "Tacklume --mode interactive|auto-bench|auto-copy|idle-first|idle-hold|stress|pixel-check|render-fixture \\\n  --lifecycle S0|S1|S2|S3|S4 --out DIR --n N --hold-ms MS --primary-only (auto-bench)"
         );
         return ExitCode::SUCCESS;
     }
@@ -119,11 +121,12 @@ fn main() -> ExitCode {
     let slot = map
         .get("lifecycle")
         .and_then(|s| LifeSlot::parse(s))
-        .unwrap_or(LifeSlot::S0);
+        .unwrap_or(LifeSlot::S1);
 
     match mode.as_str() {
         "auto-bench" => return commands::run_auto_bench(&out, slot, &map),
         "auto-copy" => return commands::run_auto_copy(&out, slot, &map),
+        "idle-first" => return commands::run_idle_first(&out, slot, &map),
         "idle-hold" => return commands::run_idle_hold(&out, slot, &map),
         "stress" => return commands::run_stress(&out, slot, &map),
         "pixel-check" => return commands::run_pixel_check(&out, slot),

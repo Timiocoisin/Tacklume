@@ -2,6 +2,75 @@ use std::{fs, path::PathBuf, process::ExitCode, time::Duration};
 
 use crate::app::{self, stats, App, LifeSlot};
 
+pub(crate) fn run_idle_first(
+    out: &PathBuf,
+    slot: LifeSlot,
+    map: &std::collections::HashMap<String, String>,
+) -> ExitCode {
+    // Measures the first capture AFTER an idle window, not back-to-back captures.
+    let hold: u64 = map
+        .get("hold-ms")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(15_000);
+    let mut app = App::new(slot, out.clone());
+    let meta_notes = |app: &App| {
+        format!(
+            "freeze={:.1}ms [{}]",
+            app.capture.last_freeze_ms,
+            app.capture
+                .last_meta
+                .iter()
+                .map(|m| m.notes.clone())
+                .collect::<Vec<_>>()
+                .join(" | ")
+        )
+    };
+    let warm = app.run_auto_visible_only("idle_warm");
+    let warm_meta = meta_notes(&app);
+    std::thread::sleep(Duration::from_millis(hold));
+    // The lifecycle timer normally ticks every second; this expires the retain
+    // window and releases the device exactly like a long idle would.
+    app.tick_lifecycle();
+    // Real captures are preceded by pointer activity, which is what the timer
+    // observes to warm the device again. `--no-resume-prewarm` keeps the worst
+    // case where the hotkey itself is the first input after idle.
+    let resumed = !map.contains_key("no-resume-prewarm");
+    if resumed {
+        app.force_prewarm();
+    }
+    let first = app.run_auto_visible_only("idle_first");
+    let first_meta = meta_notes(&app);
+    let second = app.run_auto_visible_only("idle_second");
+    let second_meta = meta_notes(&app);
+    let summary = |name: &str,
+                   r: &Result<tacklume_capture::metrics::InteractionTimings, String>,
+                   meta: &str| match r {
+        Ok(t) => {
+            let s = t.spans_ms();
+            format!(
+                "{name}: ok t1_t3={:.3} t3_t6={:.3} t1_t6={:.3} [{meta}]\n",
+                s.t1_t3.unwrap_or(-1.0),
+                s.t3_t5.unwrap_or(-1.0) + s.t5_t6.unwrap_or(0.0),
+                s.t1_t6.unwrap_or(-1.0)
+            )
+        }
+        Err(e) => format!("{name}: FAIL {e}\n"),
+    };
+    let text = format!(
+        "idle_first lifecycle={} hold_ms={hold} resume_prewarm={resumed}\n{}{}{}T7=NOT_TESTED\n",
+        slot.label(),
+        summary("warm", &warm, &warm_meta),
+        summary("first_after_idle", &first, &first_meta),
+        summary("second", &second, &second_meta)
+    );
+    let _ = fs::write(out.join("idle_first_summary.txt"), &text);
+    print!("{text}");
+    if first.is_err() || second.is_err() {
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
 pub(crate) fn run_auto_bench(
     out: &PathBuf,
     slot: LifeSlot,
@@ -73,12 +142,24 @@ pub(crate) fn run_idle_hold(
         .and_then(|s| s.parse().ok())
         .unwrap_or(300_000);
     let mix = map.get("mix").map(|s| s != "0").unwrap_or(true);
+    let mix_n: usize = map
+        .get("mix-n")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
+    // `--mix-visible` skips the clipboard path so memory probes isolate capture.
+    let visible_mix = map.contains_key("mix-visible");
     let mut app = App::new(slot, out.clone());
     if mix {
-        for _ in 0..3 {
-            let _ = app.run_auto_confirm_copy("idle_mix", 160, 120);
+        for _ in 0..mix_n {
+            if visible_mix {
+                let _ = app.run_auto_visible_only("idle_mix_visible");
+            } else {
+                let _ = app.run_auto_confirm_copy("idle_mix", 160, 120);
+            }
         }
-        app.close_all_pins();
+        if !visible_mix {
+            app.close_all_pins();
+        }
     }
     let _ = fs::write(
         out.join("idle_ready.txt"),

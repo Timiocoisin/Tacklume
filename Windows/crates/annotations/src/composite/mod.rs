@@ -21,7 +21,11 @@ pub fn composite_cpu(doc: &AnnotationDocument) -> Result<(CompositeImage, f64), 
     let mut anns: Vec<&AnnotationObject> = doc.annotations.iter().collect();
     anns.sort_by_key(|a| a.z_order);
     for a in anns {
-        apply_annotation(&mut out, w, h, a);
+        if a.annotation_type == AnnotationType::Eraser {
+            apply_eraser(&mut out, &doc.original_image, w, h, a);
+        } else {
+            apply_annotation(&mut out, w, h, a);
+        }
     }
     let ms = qpc_ms(t0, qpc(), qpc_freq());
     Ok((
@@ -70,11 +74,33 @@ fn apply_annotation(px: &mut [u8], w: u32, h: u32, a: &AnnotationObject) {
     match a.annotation_type {
         AnnotationType::Rect => {
             let (l, t, r, b) = a.geometry.normalized();
-            stroke_rect(px, w, h, l, t, r, b, a.stroke_color, a.stroke_width, a.opacity);
+            stroke_rect(
+                px,
+                w,
+                h,
+                l,
+                t,
+                r,
+                b,
+                a.stroke_color,
+                a.stroke_width,
+                a.opacity,
+            );
         }
         AnnotationType::Ellipse => {
             let (l, t, r, b) = a.geometry.normalized();
-            stroke_ellipse(px, w, h, l, t, r, b, a.stroke_color, a.stroke_width, a.opacity);
+            stroke_ellipse(
+                px,
+                w,
+                h,
+                l,
+                t,
+                r,
+                b,
+                a.stroke_color,
+                a.stroke_width,
+                a.opacity,
+            );
         }
         AnnotationType::Line | AnnotationType::Arrow => {
             stroke_line(
@@ -117,6 +143,7 @@ fn apply_annotation(px: &mut [u8], w: u32, h: u32, a: &AnnotationObject) {
                 );
             }
         }
+        AnnotationType::Serial => {} // Desktop serial glyphs are rendered through DirectWrite.
         AnnotationType::Text => {
             if let Some(t) = &a.text {
                 // Minimal glyph: draw text as filled rects per char cell (placeholder for layout)
@@ -126,12 +153,13 @@ fn apply_annotation(px: &mut [u8], w: u32, h: u32, a: &AnnotationObject) {
         }
         AnnotationType::Mosaic => {
             if let Some(m) = &a.mosaic {
-                apply_mosaic(px, w, h, &m.region, m.block_size.max(2));
+                apply_redaction(px, w, h, a, m);
             } else {
                 let (l, t, r, b) = a.geometry.normalized();
                 apply_mosaic_xy(px, w, h, l, t, r, b, 8);
             }
         }
+        AnnotationType::Eraser => {}
         AnnotationType::SolidBlock => {
             let (l, t, r, b) = a.geometry.normalized();
             fill_rect(px, w, h, l, t, r, b, a.fill_color, a.opacity);
@@ -333,9 +361,206 @@ fn stamp_text_blocks(px: &mut [u8], w: u32, h: u32, t: &crate::doc::TextProps) {
     let _ = h;
 }
 
-fn apply_mosaic(px: &mut [u8], w: u32, h: u32, region: &crate::doc::Geometry, block: u32) {
-    let (l, t, r, b) = region.normalized();
-    apply_mosaic_xy(px, w, h, l, t, r, b, block);
+fn apply_redaction(
+    pixels: &mut [u8],
+    width: u32,
+    height: u32,
+    object: &crate::doc::AnnotationObject,
+    style: &crate::doc::MosaicProps,
+) {
+    use crate::doc::MosaicEffect;
+    let Some((x0, y0, x1, y1, mask)) = annotation_mask(width, height, &style.region, object) else {
+        return;
+    };
+    let (w, h) = (x1 - x0, y1 - y0);
+    let stride = width as usize * 4;
+    if mask.is_empty() && style.effect == MosaicEffect::Pixelate {
+        apply_mosaic_xy(
+            pixels,
+            width,
+            height,
+            x0 as f32,
+            y0 as f32,
+            x1 as f32,
+            y1 as f32,
+            style.block_size,
+        );
+        return;
+    }
+    let mut patch = Vec::with_capacity(w * h * 4);
+    for y in y0..y1 {
+        patch.extend_from_slice(&pixels[y * stride + x0 * 4..y * stride + x1 * 4]);
+    }
+    match style.effect {
+        MosaicEffect::Pixelate => apply_mosaic_xy(
+            &mut patch,
+            w as u32,
+            h as u32,
+            0.0,
+            0.0,
+            w as f32,
+            h as f32,
+            style.block_size,
+        ),
+        MosaicEffect::Blur => {
+            blur_redaction(&mut patch, w, h, style.blur_radius.clamp(1, 64) as usize)
+        }
+    }
+    for y in 0..h {
+        let dst = ((y + y0) * width as usize + x0) * 4;
+        if mask.is_empty() {
+            pixels[dst..dst + w * 4].copy_from_slice(&patch[y * w * 4..(y + 1) * w * 4]);
+        } else {
+            for x in 0..w {
+                let i = y * w + x;
+                if mask[i] {
+                    pixels[dst + x * 4..dst + x * 4 + 4].copy_from_slice(&patch[i * 4..i * 4 + 4]);
+                }
+            }
+        }
+    }
+}
+
+pub fn apply_eraser(
+    pixels: &mut [u8],
+    original: &[u8],
+    width: u32,
+    height: u32,
+    object: &AnnotationObject,
+) {
+    let Some((x0, y0, x1, y1, mask)) = annotation_mask(width, height, &object.geometry, object)
+    else {
+        return;
+    };
+    let (w, h) = (x1 - x0, y1 - y0);
+    for y in 0..h {
+        let dst = ((y + y0) * width as usize + x0) * 4;
+        if mask.is_empty() {
+            pixels[dst..dst + w * 4].copy_from_slice(&original[dst..dst + w * 4]);
+        } else {
+            for x in 0..w {
+                if mask[y * w + x] {
+                    let i = dst + x * 4;
+                    pixels[i..i + 4].copy_from_slice(&original[i..i + 4]);
+                }
+            }
+        }
+    }
+}
+
+fn annotation_mask(
+    width: u32,
+    height: u32,
+    region: &crate::doc::Geometry,
+    object: &AnnotationObject,
+) -> Option<(usize, usize, usize, usize, Vec<bool>)> {
+    let (mut left, mut top, mut right, mut bottom) = region.normalized();
+    let radius = object.stroke_width.clamp(1.0, 100.0) * 0.5;
+    let brush = !object.points.is_empty();
+    if brush {
+        left = f32::INFINITY;
+        top = f32::INFINITY;
+        right = f32::NEG_INFINITY;
+        bottom = f32::NEG_INFINITY;
+        for &(x, y) in &object.points {
+            left = left.min(x - radius);
+            top = top.min(y - radius);
+            right = right.max(x + radius);
+            bottom = bottom.max(y + radius);
+        }
+    }
+    let x0 = left.floor().clamp(0.0, width as f32) as usize;
+    let y0 = top.floor().clamp(0.0, height as f32) as usize;
+    let x1 = right.ceil().clamp(0.0, width as f32) as usize;
+    let y1 = bottom.ceil().clamp(0.0, height as f32) as usize;
+    if x0 >= x1 || y0 >= y1 {
+        return None;
+    }
+
+    let (w, h) = (x1 - x0, y1 - y0);
+    let mut mask = if brush {
+        vec![false; w * h]
+    } else {
+        Vec::new()
+    };
+    if brush {
+        for segment in object.points.windows(2) {
+            let [(ax, ay), (bx, by)] = segment else {
+                continue;
+            };
+            let dx = bx - ax;
+            let dy = by - ay;
+            let length = dx.hypot(dy);
+            // Split long segments so a diagonal doesn't scan its entire bounding box.
+            let steps = (length / radius.max(8.0)).ceil().max(1.0) as usize;
+            for step in 0..steps {
+                let start = step as f32 / steps as f32;
+                let end = (step + 1) as f32 / steps as f32;
+                let (ax, ay, bx, by) = (
+                    ax + dx * start,
+                    ay + dy * start,
+                    ax + dx * end,
+                    ay + dy * end,
+                );
+                let (dx, dy) = (bx - ax, by - ay);
+                let length2 = (dx * dx + dy * dy).max(f32::EPSILON);
+                let l = ((ax.min(bx) - radius).floor() as i32).max(x0 as i32) as usize;
+                let t = ((ay.min(by) - radius).floor() as i32).max(y0 as i32) as usize;
+                let r = ((ax.max(bx) + radius).ceil().max(0.0) as usize).min(x1);
+                let b = ((ay.max(by) + radius).ceil().max(0.0) as usize).min(y1);
+                for y in t..b {
+                    for x in l..r {
+                        let ox = x as f32 + 0.5 - ax;
+                        let oy = y as f32 + 0.5 - ay;
+                        let f = ((ox * dx + oy * dy) / length2).clamp(0.0, 1.0);
+                        if (ox - f * dx).powi(2) + (oy - f * dy).powi(2) <= radius * radius {
+                            mask[(y - y0) * w + (x - x0)] = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Some((x0, y0, x1, y1, mask))
+}
+
+fn blur_redaction(pixels: &mut [u8], width: usize, height: usize, radius: usize) {
+    let mut temp = vec![0; pixels.len()];
+    let pass = |source: &[u8], output: &mut [u8], horizontal: bool| {
+        let (lines, length, stride, jump) = if horizontal {
+            (height, width, 4, width * 4)
+        } else {
+            (width, height, width * 4, 4)
+        };
+        for line in 0..lines {
+            let base = line * jump;
+            let mut sum = [0u32; 3];
+            let mut left = 0;
+            let mut right = 0;
+            for center in 0..length {
+                let first = center.saturating_sub(radius);
+                let last = (center + radius + 1).min(length);
+                while right < last {
+                    for c in 0..3 {
+                        sum[c] += u32::from(source[base + right * stride + c]);
+                    }
+                    right += 1;
+                }
+                while left < first {
+                    for c in 0..3 {
+                        sum[c] -= u32::from(source[base + left * stride + c]);
+                    }
+                    left += 1;
+                }
+                for c in 0..3 {
+                    output[base + center * stride + c] = (sum[c] / (right - left) as u32) as u8;
+                }
+                output[base + center * stride + 3] = 255;
+            }
+        }
+    };
+    pass(pixels, &mut temp, true);
+    pass(&temp, pixels, false);
 }
 
 fn apply_mosaic_xy(px: &mut [u8], w: u32, h: u32, l: f32, t: f32, r: f32, b: f32, block: u32) {

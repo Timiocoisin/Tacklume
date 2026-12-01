@@ -36,6 +36,8 @@ if ($Offline) {
     $cargoCommand += ' --offline'
 }
 
+$previousTacklumeBuildDate = $env:TACKLUME_BUILD_DATE
+$env:TACKLUME_BUILD_DATE = Get-Date -Format 'yyyy-MM-dd'
 Push-Location $repo
 try {
     cmd.exe /d /s /c "call `"$vcvars`" >nul && $cargoCommand"
@@ -48,4 +50,5 @@ try {
     Get-Item -LiteralPath $exe
 } finally {
     Pop-Location
+    $env:TACKLUME_BUILD_DATE = $previousTacklumeBuildDate
 }

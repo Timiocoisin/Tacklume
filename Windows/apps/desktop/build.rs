@@ -1,11 +1,13 @@
 use std::{env, path::PathBuf, process::Command};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=TACKLUME_BUILD_DATE");
+    if let Ok(date) = env::var("TACKLUME_BUILD_DATE") {
+        println!("cargo:rustc-env=TACKLUME_BUILD_DATE={date}");
+    }
     println!("cargo:rerun-if-changed=assets/Tacklume.ico");
     println!("cargo:rerun-if-changed=assets/Tacklume.rc");
-    if env::var_os("CARGO_FEATURE_DESKTOP_RELEASE").is_none() {
-        return;
-    }
+    // Embed the app icon whenever rc.exe is available (preview + release builds).
     let resource =
         PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR")).join("Tacklume.res");
     let status = Command::new("rc.exe")
@@ -14,8 +16,16 @@ fn main() {
         .arg("/fo")
         .arg(&resource)
         .arg("Tacklume.rc")
-        .status()
-        .expect("start rc.exe from the Visual Studio developer environment");
-    assert!(status.success(), "Tacklume resource compilation failed");
-    println!("cargo:rustc-link-arg-bin=Tacklume={}", resource.display());
+        .status();
+    match status {
+        Ok(status) if status.success() => {
+            println!("cargo:rustc-link-arg-bin=Tacklume={}", resource.display());
+        }
+        Ok(status) => {
+            println!("cargo:warning=Tacklume.rc compile failed ({status}); EXE icon skipped");
+        }
+        Err(err) => {
+            println!("cargo:warning=rc.exe unavailable ({err}); EXE icon skipped");
+        }
+    }
 }

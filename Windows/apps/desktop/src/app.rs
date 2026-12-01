@@ -78,6 +78,8 @@ pub struct App {
     pub last_timings: Option<InteractionTimings>,
     pub metrics_csv: PathBuf,
     pub attempt: usize,
+    /// Last `GetLastInputInfo` timestamp seen, for activity-driven prewarm.
+    last_input_time: u32,
 }
 
 impl App {
@@ -105,13 +107,55 @@ impl App {
             last_timings: None,
             metrics_csv,
             attempt: 0,
+            last_input_time: last_input_time(),
         }
+        .prewarmed()
+    }
+
+    /// Pay device creation once at startup instead of inside the first hotkey.
+    fn prewarmed(mut self) -> Self {
+        self.capture.prewarm();
+        tacklume_capture::overlay::prewarm();
+        self
     }
 
     pub fn tick_lifecycle(&mut self) {
         if self.life.tick_expire() {
             self.capture.drop_devices();
         }
+        self.prewarm_on_activity();
+    }
+
+    /// After a long idle the device was released for memory; rebuild it as soon
+    /// as the user is active again, i.e. before the capture hotkey arrives.
+    pub fn prewarm_on_activity(&mut self) {
+        if self.capture.is_warm() {
+            return;
+        }
+        let now = last_input_time();
+        if now == self.last_input_time {
+            return;
+        }
+        self.last_input_time = now;
+        self.capture.prewarm();
+        tacklume_capture::overlay::prewarm();
+        wake_compositor();
+    }
+
+    /// Force the warm path (benchmarks and tests only).
+    pub fn force_prewarm(&mut self) {
+        self.capture.prewarm();
+        tacklume_capture::overlay::prewarm();
+        wake_compositor();
+        self.last_input_time = last_input_time();
+    }
+
+    pub fn create_pin(&mut self, mut pin: PinImage) -> Result<(), String> {
+        let config = crate::config::AppConfig::load();
+        pin.always_on_top = config.pin_default_topmost;
+        pin.opacity = config.pin_default_opacity;
+        pin.wheel_scale_step = config.pin_scale_step;
+        self.pins.create_interactive(pin).map(|_| ())
     }
 
     pub fn close_all_pins(&mut self) {
@@ -121,14 +165,16 @@ impl App {
     /// Interactive capture: freeze → overlay → select → annotate.
     pub fn run_interactive_capture(
         &mut self,
+        owner: windows::Win32::Foundation::HWND,
         scenario: &str,
         hotkey_qpc: Option<i64>,
+        start_long: bool,
     ) -> Result<(), String> {
         if self.busy {
             return Err("busy".into());
         }
         self.busy = true;
-        let r = self.capture_session(scenario, hotkey_qpc, false);
+        let r = self.capture_session(scenario, hotkey_qpc, false, Some(owner), start_long);
         self.busy = false;
         r.map(|_| ())
     }
@@ -154,7 +200,7 @@ impl App {
             return Err("busy".into());
         }
         self.busy = true;
-        let r = self.capture_session(scenario, None, true);
+        let r = self.capture_session(scenario, None, true, None, false);
         self.busy = false;
         r
     }
@@ -164,6 +210,8 @@ impl App {
         scenario: &str,
         hotkey_qpc: Option<i64>,
         auto_cancel_after_present: bool,
+        owner: Option<windows::Win32::Foundation::HWND>,
+        start_long: bool,
     ) -> Result<InteractionTimings, String> {
         assert!(overlay_requires_fresh_frame());
         let mut t = InteractionTimings::default();
@@ -173,7 +221,7 @@ impl App {
         }
         t.mark_t2_now();
         let outcome = (|| {
-            let frozen = if auto_cancel_after_present && self.benchmark_primary_only {
+            let mut frozen = if auto_cancel_after_present && self.benchmark_primary_only {
                 self.capture.freeze_primary_fresh()?
             } else {
                 self.capture.freeze_all_fresh()?
@@ -204,8 +252,13 @@ impl App {
                 std::thread::sleep(Duration::from_millis(40));
                 return Ok(());
             }
-            let (outcome, metrics) =
-                annotate_ui::run_annotate_session(&mut host, &frozen, &self.save_dir)?;
+            let (outcome, metrics) = annotate_ui::run_annotate_session(
+                &mut host,
+                &mut frozen,
+                &self.save_dir,
+                start_long,
+                || self.capture.freeze_all_fresh(),
+            )?;
             drop(host);
             drop(frozen);
             if let Some(ms) = metrics.release_to_toolbar_ms {
@@ -217,12 +270,35 @@ impl App {
             }
             match outcome {
                 AnnotateOutcome::Cancelled => t.notes.push_str(";annotate=cancel"),
-                AnnotateOutcome::Copied => t.notes.push_str(";annotate=copy"),
+                AnnotateOutcome::Copied(anchor) => {
+                    t.notes.push_str(";annotate=copy");
+                    if let Some(owner) = owner {
+                        unsafe {
+                            crate::platform::runtime::show_copy_at(owner, anchor);
+                        }
+                    }
+                }
+
+                AnnotateOutcome::TextCopied(anchor) => {
+                    t.notes.push_str(";annotate=ocr_copy");
+                    if let Some(owner) = owner {
+                        unsafe {
+                            crate::platform::runtime::show_copy_notice_at(
+                                owner,
+                                anchor,
+                                "已复制文字",
+                            );
+                        }
+                    }
+                }
                 AnnotateOutcome::Saved(p) => {
-                    t.notes.push_str(&format!(";annotate=save:{}", p.display()))
+                    t.notes.push_str(&format!(";annotate=save:{}", p.display()));
+                    if crate::config::AppConfig::load().save_notice {
+                        annotate_ui::message_tip("已保存图像", &p.display().to_string());
+                    }
                 }
                 AnnotateOutcome::Pinned { x, y, image } => {
-                    self.pins.create_interactive(PinImage::from_bgra(
+                    self.create_pin(PinImage::from_bgra(
                         image.width,
                         image.height,
                         image.pixel_buffer,
@@ -321,6 +397,10 @@ impl App {
     }
 
     fn end_session_resources(&mut self) {
+        // Free the per-capture textures before deciding whether the device
+        // stays warm; otherwise a resident device keeps hundreds of MiB of
+        // staging memory alive between captures.
+        self.capture.flush();
         self.life.on_session_end();
         if !self.life.should_keep_device_after_session() {
             self.capture.drop_devices();
@@ -361,6 +441,27 @@ impl App {
 pub fn append_line(path: &Path, line: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(f, "{line}");
+    }
+}
+
+fn last_input_time() -> u32 {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    if unsafe { GetLastInputInfo(&mut info) }.as_bool() {
+        info.dwTime
+    } else {
+        0
+    }
+}
+
+/// The first DWM flush after a long idle can take ~100 ms while the compositor
+/// leaves its low-power state; do it during prewarm, not inside the capture.
+fn wake_compositor() {
+    unsafe {
+        let _ = windows::Win32::Graphics::Dwm::DwmFlush();
     }
 }
 

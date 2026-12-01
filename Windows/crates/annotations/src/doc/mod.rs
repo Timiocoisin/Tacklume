@@ -18,9 +18,11 @@ pub enum AnnotationType {
     Text,
     Mosaic,
     SolidBlock,
+    Eraser,
+    Serial,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Geometry {
     pub x0: f32,
     pub y0: f32,
@@ -45,16 +47,120 @@ pub struct TextProps {
     pub font_family: String,
     pub font_size: f32,
     pub font_weight: u16,
+    pub italic: bool,
+    pub outline: bool,
+    pub background: Option<[u8; 4]>,
     pub text_color: [u8; 4], // BGRA
     pub text_bounds: Geometry,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MosaicEffect {
+    #[default]
+    Pixelate,
+    Blur,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct MosaicProps {
     pub region: Geometry,
     pub block_size: u32,
-    /// "pixelate" | solid handled by SolidBlock type
-    pub processing_mode: String,
+    pub effect: MosaicEffect,
+    pub blur_radius: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GeometryPaint {
+    #[default]
+    Stroke,
+    Fill,
+    StrokeAndFill,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GeometryDash {
+    #[default]
+    Solid,
+    Dash,
+    Dot,
+    DashDot,
+    DashDotDot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GeometryOptions {
+    pub paint: GeometryPaint,
+    pub dash: GeometryDash,
+    pub corner_radius: f32,
+    pub rotation: f32,
+    pub start_angle: f32,
+    pub sweep_angle: f32,
+    pub inner_ratio: f32,
+    pub fill_color: [u8; 4],
+    pub opacity: f32,
+}
+
+impl Default for GeometryOptions {
+    fn default() -> Self {
+        Self {
+            paint: GeometryPaint::Stroke,
+            dash: GeometryDash::Solid,
+            corner_radius: 0.0,
+            rotation: 0.0,
+            start_angle: 0.0,
+            sweep_angle: 360.0,
+            inner_ratio: 0.0,
+            fill_color: [246, 130, 59, 120],
+            opacity: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArrowHead {
+    #[default]
+    Open,
+    Outline,
+    Solid,
+    Notched,
+}
+
+impl ArrowHead {
+    /// Points in local coordinates from the tip, in units of head length.
+    pub fn profile(self) -> &'static [(f32, f32)] {
+        match self {
+            Self::Open => &[(1.0, -0.48), (0.0, 0.0), (1.0, 0.48)],
+            Self::Outline | Self::Solid => &[(1.0, -0.48), (0.0, 0.0), (1.0, 0.48)],
+            Self::Notched => &[(1.0, -0.48), (0.0, 0.0), (1.0, 0.48), (0.70, 0.0)],
+        }
+    }
+
+    pub fn filled(self) -> bool {
+        matches!(self, Self::Solid | Self::Notched)
+    }
+
+    pub fn shaft_inset(self) -> f32 {
+        match self {
+            Self::Open => 0.0,
+            Self::Outline | Self::Solid => 1.0,
+            Self::Notched => 0.70,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HighlighterShape {
+    #[default]
+    Freehand,
+    Line,
+    Rectangle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SerialMark {
+    pub number: u32,
+    pub shape: GeometryPaint,
+    pub tip: Option<(f32, f32)>,
 }
 
 #[derive(Clone, Debug)]
@@ -62,6 +168,7 @@ pub struct AnnotationObject {
     pub annotation_id: u64,
     pub annotation_type: AnnotationType,
     pub geometry: Geometry,
+    pub geometry_options: Option<GeometryOptions>,
     pub stroke_color: [u8; 4],
     pub fill_color: [u8; 4],
     pub stroke_width: f32,
@@ -70,7 +177,17 @@ pub struct AnnotationObject {
     pub z_order: i32,
     pub points: Vec<(f32, f32)>,
     pub text: Option<TextProps>,
+    pub serial: Option<SerialMark>,
     pub mosaic: Option<MosaicProps>,
+    /// Rect/Ellipse: draw filled interior using `fill_color`.
+    pub filled: bool,
+    /// Arrow: draw heads at both ends when true.
+    pub arrow_double: bool,
+    pub arrow_head: ArrowHead,
+    pub stroke_dash: GeometryDash,
+    pub smooth_pen: bool,
+    pub highlighter_shape: HighlighterShape,
+    pub highlighter_multiply: bool,
 }
 
 impl AnnotationObject {
@@ -79,6 +196,7 @@ impl AnnotationObject {
             annotation_id: NEXT_ANN.fetch_add(1, Ordering::SeqCst),
             annotation_type: ty,
             geometry: geo,
+            geometry_options: None,
             stroke_color: [0, 0, 255, 255],
             fill_color: [0, 0, 0, 0],
             stroke_width: 3.0,
@@ -87,8 +205,22 @@ impl AnnotationObject {
             z_order: 0,
             points: Vec::new(),
             text: None,
+            serial: None,
             mosaic: None,
+            filled: false,
+            arrow_double: false,
+            arrow_head: ArrowHead::default(),
+            stroke_dash: GeometryDash::Solid,
+            smooth_pen: true,
+            highlighter_shape: HighlighterShape::Freehand,
+            highlighter_multiply: false,
         }
+    }
+
+    pub fn duplicate(&self) -> Self {
+        let mut object = self.clone();
+        object.annotation_id = NEXT_ANN.fetch_add(1, Ordering::Relaxed);
+        object
     }
 
     pub fn approx_bytes(&self) -> usize {

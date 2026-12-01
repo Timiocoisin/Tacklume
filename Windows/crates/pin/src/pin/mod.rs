@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::HWND;
 
+use crate::action::{PinIoAction, PinPendingAction};
 use crate::render::{BackendKind, PinSurface};
 use crate::timing::{qpc, qpc_freq, qpc_ms};
 
@@ -21,12 +22,14 @@ pub struct PinImage {
     pub original_w: u32,
     pub original_h: u32,
     pub current_scale: f32,
+    pub wheel_scale_step: f32,
     /// Window opacity 0.0–1.0 (does not mutate pixels).
     pub opacity: f32,
     pub screen_x: i32,
     pub screen_y: i32,
     pub always_on_top: bool,
-    pub click_through: bool,
+    pub locked: bool,
+    pub pass_through: bool,
 }
 
 impl PinImage {
@@ -42,11 +45,13 @@ impl PinImage {
             original_w: width,
             original_h: height,
             current_scale: 1.0,
+            wheel_scale_step: 1.12,
             opacity: 1.0,
             screen_x: x,
             screen_y: y,
             always_on_top: true,
-            click_through: false,
+            locked: false,
+            pass_through: false,
         }
     }
 
@@ -62,7 +67,10 @@ impl PinImage {
 
     pub fn set_scale_at_cursor(&mut self, factor: f32, cursor_x: i32, cursor_y: i32) {
         let old = self.current_scale;
-        let new = (old * factor).clamp(0.1, 8.0);
+        let limit = (32_000_000.0 / (self.original_w as f32 * self.original_h as f32))
+            .sqrt()
+            .min(5.0);
+        let new = (old * factor).clamp(old.min(0.1).min(limit), limit);
         if (new - old).abs() < f32::EPSILON {
             return;
         }
@@ -73,6 +81,35 @@ impl PinImage {
         self.screen_x = cursor_x - (rel_x as f32 * ratio).round() as i32;
         self.screen_y = cursor_y - (rel_y as f32 * ratio).round() as i32;
         self.current_scale = new;
+    }
+
+    pub fn rotate_quarter(&mut self, clockwise: bool) {
+        let (width, height) = (self.original_w as usize, self.original_h as usize);
+        let (before_w, before_h) = self.display_size();
+        let mut pixels = vec![0; self.pixels.len()];
+        for y in 0..height {
+            for x in 0..width {
+                let from = (y * width + x) * 4;
+                let (nx, ny) = if clockwise {
+                    (height - 1 - y, x)
+                } else {
+                    (y, width - 1 - x)
+                };
+                let to = (ny * height + nx) * 4;
+                pixels[to..to + 4].copy_from_slice(&self.pixels[from..from + 4]);
+            }
+        }
+        self.pixels = pixels;
+        std::mem::swap(&mut self.original_w, &mut self.original_h);
+        self.image_width = self.original_w;
+        self.image_height = self.original_h;
+        let (w, h) = self.display_size();
+        self.screen_x = self
+            .screen_x
+            .saturating_add((before_w as i32 - w as i32) / 2);
+        self.screen_y = self
+            .screen_y
+            .saturating_add((before_h as i32 - h as i32) / 2);
     }
 
     pub fn reset_scale(&mut self) {
@@ -174,13 +211,6 @@ impl PinManager {
         Ok(())
     }
 
-    pub fn set_click_through(&mut self, id: u64, on: bool) -> Result<(), String> {
-        let e = self.get_mut(id).ok_or("pin not found")?;
-        e.image.click_through = on;
-        e.surface.set_click_through(on)?;
-        Ok(())
-    }
-
     pub fn hide(&mut self, id: u64) -> Result<(), String> {
         let e = self.get_mut(id).ok_or("pin not found")?;
         e.surface.hide()?;
@@ -203,26 +233,180 @@ impl PinManager {
         }
     }
 
-    pub fn sync_interactive_windows(&mut self) {
+    pub fn sync_interactive_windows(&mut self) -> Vec<(u64, PinIoAction)> {
+        let mut io = Vec::new();
+        let mut close_all = false;
         let mut index = 0;
         while index < self.pins.len() {
+            let pending = self.pins[index].surface.take_pending();
+            if let Some((x, y)) = self.pins[index].surface.take_moved_position() {
+                self.pins[index].image.screen_x = x;
+                self.pins[index].image.screen_y = y;
+            }
+            if let Some(action) = pending {
+                let id = self.pins[index].image.pin_id;
+                match action {
+                    PinPendingAction::Close => {
+                        self.pins.remove(index).surface.destroy();
+                        continue;
+                    }
+                    PinPendingAction::CloseAll => {
+                        close_all = true;
+                        break;
+                    }
+                    PinPendingAction::Hide => {
+                        let _ = self.pins[index].surface.hide();
+                    }
+                    PinPendingAction::ToggleLock => {
+                        let entry = &mut self.pins[index];
+                        entry.image.locked = !entry.image.locked;
+                        entry.surface.sync_interaction(&entry.image);
+                    }
+                    PinPendingAction::TogglePassThrough => {
+                        let entry = &mut self.pins[index];
+                        entry.image.pass_through = !entry.image.pass_through;
+                        entry.surface.sync_interaction(&entry.image);
+                    }
+                    PinPendingAction::Rotate(clockwise) => {
+                        let entry = &mut self.pins[index];
+                        if !entry.image.locked {
+                            entry.image.rotate_quarter(clockwise);
+                            let _ = entry.surface.present(&entry.image);
+                        }
+                    }
+                    PinPendingAction::ResetScale => {
+                        if self.pins[index].image.locked {
+                            index += 1;
+                            continue;
+                        }
+                        self.pins[index].image.reset_scale();
+                        let image = self.pins[index].image.clone();
+                        let _ = self.pins[index].surface.present(&image);
+                    }
+                    PinPendingAction::SetScale(scale) => {
+                        let (cx, cy, factor) = {
+                            let e = &self.pins[index];
+                            let (cx, cy) = (
+                                e.image.screen_x + e.image.display_size().0 as i32 / 2,
+                                e.image.screen_y + e.image.display_size().1 as i32 / 2,
+                            );
+                            let factor =
+                                (scale / e.image.current_scale.max(0.01)).clamp(0.02, 50.0);
+                            (cx, cy, factor)
+                        };
+                        self.pins[index].image.set_scale_at_cursor(factor, cx, cy);
+                        let image = self.pins[index].image.clone();
+                        let _ = self.pins[index].surface.present(&image);
+                    }
+                    PinPendingAction::SetOpacity(opacity) => {
+                        let _ = self.set_opacity(id, opacity);
+                    }
+                    PinPendingAction::ToggleTopmost => {
+                        let on = !self.pins[index].image.always_on_top;
+                        let _ = self.set_topmost(id, on);
+                    }
+                    PinPendingAction::Copy => io.push((id, PinIoAction::Copy)),
+                    PinPendingAction::SavePng => io.push((id, PinIoAction::SavePng)),
+                    PinPendingAction::SaveJpeg => io.push((id, PinIoAction::SaveJpeg)),
+                    PinPendingAction::WheelZoom { zoom_in, cx, cy } => {
+                        let step = self.pins[index].image.wheel_scale_step;
+                        let factor = if zoom_in { step } else { step.recip() };
+                        if !self.pins[index].image.locked {
+                            let _ = self.scale_at(id, factor, cx, cy);
+                        }
+                    }
+                    PinPendingAction::WheelOpacity(delta) => {
+                        let next = (self.pins[index].image.opacity + delta).clamp(0.05, 1.0);
+                        let _ = self.set_opacity(id, next);
+                    }
+                    PinPendingAction::RestoreDefaults => {
+                        {
+                            let e = &mut self.pins[index];
+                            e.image.reset_scale();
+                            e.image.opacity = 1.0;
+                            e.image.always_on_top = true;
+                            let _ = e.surface.set_topmost(true);
+                        }
+                        let image = self.pins[index].image.clone();
+                        let _ = self.pins[index].surface.present(&image);
+                    }
+                }
+            }
             if self.pins[index].surface.close_requested() {
                 self.pins.remove(index).surface.destroy();
-            } else {
-                let entry = &mut self.pins[index];
-                if let Some((x, y)) = entry.surface.take_moved_position() {
-                    entry.image.screen_x = x;
-                    entry.image.screen_y = y;
-                }
-                index += 1;
+                continue;
             }
+            index += 1;
         }
+        if close_all {
+            self.close_all();
+            io.push((0, PinIoAction::CloseAll));
+        }
+        io
     }
 
     pub fn close_all(&mut self) {
         for e in self.pins.drain(..) {
             e.surface.destroy();
         }
+    }
+
+    pub fn hide_all(&mut self) {
+        for e in &self.pins {
+            let _ = e.surface.hide();
+        }
+    }
+
+    pub fn show_all(&mut self) {
+        for e in &mut self.pins {
+            e.image.pass_through = false;
+            e.surface.sync_interaction(&e.image);
+            let _ = e.surface.show(&e.image);
+        }
+    }
+
+    pub fn summaries(&self) -> Vec<(u64, String)> {
+        self.pins
+            .iter()
+            .map(|p| {
+                let visible = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(p.surface.hwnd())
+                        .as_bool()
+                };
+                let mut text = format!(
+                    "贴图 {} · {} × {}",
+                    p.image.pin_id, p.image.original_w, p.image.original_h
+                );
+                for (state, name) in [
+                    (!visible, "已隐藏"),
+                    (p.image.locked, "锁定"),
+                    (p.image.pass_through, "穿透"),
+                ] {
+                    if state {
+                        text.push_str(" · ");
+                        text.push_str(name);
+                    }
+                }
+                (p.image.pin_id, text)
+            })
+            .collect()
+    }
+
+    pub fn restore_input(&mut self, id: u64) -> Result<(), String> {
+        let e = self.get_mut(id).ok_or("pin not found")?;
+        e.image.pass_through = false;
+        e.surface.sync_interaction(&e.image);
+        e.surface.show(&e.image)
+    }
+
+    pub fn owned_image_snapshot(&self, id: u64) -> Option<(u32, u32, Vec<u8>)> {
+        self.pins.iter().find(|p| p.image.pin_id == id).map(|p| {
+            (
+                p.image.original_w,
+                p.image.original_h,
+                p.image.pixels.clone(),
+            )
+        })
     }
 
     /// Bytes held by pin pixel buffers only (not window chrome / GPU driver).
@@ -306,4 +490,33 @@ pub fn make_pattern(kind: &str, w: u32, h: u32) -> Vec<u8> {
         }
     }
     px
+}
+
+#[cfg(test)]
+mod rotation_tests {
+    use super::*;
+    #[test]
+    fn rotates_rectangular_pin_pixels_and_preserves_scale() {
+        let mut p = PinImage::from_bgra(
+            3,
+            2,
+            (1..=6).flat_map(|x| [x, 0, 0, 255]).collect(),
+            100,
+            100,
+        );
+        p.current_scale = 2.0;
+        p.rotate_quarter(true);
+        assert_eq!((p.image_width, p.image_height), (2, 3));
+        assert_eq!(
+            p.pixels.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(),
+            vec![4, 1, 5, 2, 6, 3]
+        );
+        assert_eq!(p.current_scale, 2.0);
+        p.rotate_quarter(false);
+        assert_eq!(
+            p.pixels.chunks_exact(4).map(|p| p[0]).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+        assert_eq!((p.screen_x, p.screen_y), (100, 100));
+    }
 }

@@ -1,5 +1,7 @@
 //! Per-monitor borderless overlay windows + Direct2D freeze rendering.
 
+mod element;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -14,7 +16,8 @@ use windows::Win32::Graphics::Direct2D::{
     ID2D1SolidColorBrush, D2D1_BITMAP_OPTIONS, D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
     D2D1_BITMAP_OPTIONS_CPU_READ, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_FACTORY_OPTIONS, D2D1_FACTORY_TYPE_SINGLE_THREADED,
-    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_MAP_OPTIONS_READ,
+    D2D1_INTERPOLATION_MODE_LINEAR, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+    D2D1_MAP_OPTIONS_READ,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, DWRITE_FACTORY_TYPE_SHARED,
@@ -31,7 +34,8 @@ use windows::Win32::Graphics::Dxgi::{
 // IDXGISurface still used for swapchain backbuffer → D2D target.
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE, VK_RETURN,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_ESCAPE, VK_MENU, VK_RETURN, VK_SHIFT,
+    VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos, GetWindowLongPtrW, LoadCursorW,
@@ -39,8 +43,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HWND_TOPMOST, IDC_ARROW, IDC_CROSS,
     IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SWP_NOACTIVATE,
     SWP_SHOWWINDOW, SW_SHOW, WDA_EXCLUDEFROMCAPTURE, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR,
-    WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONUP, WM_SETCURSOR, WNDCLASSW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::capture::FrozenOutput;
@@ -52,9 +57,87 @@ const CLASS: &str = "TacklumePoC04Overlay";
 static GPU_PROBE: AtomicBool = AtomicBool::new(false);
 static EVIDENCE_CAPTURE: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    // Factories are expensive to create (DLL load + device enumeration) and are
+    // immutable, so keep one per UI thread instead of one per overlay window.
+    static D2D_FACTORY: std::cell::RefCell<Option<ID2D1Factory1>> =
+        const { std::cell::RefCell::new(None) };
+    static DW_FACTORY: std::cell::RefCell<Option<IDWriteFactory>> =
+        const { std::cell::RefCell::new(None) };
+    // One Direct2D device per D3D device; windows only add contexts and targets.
+    static D2D_DEVICE: std::cell::RefCell<Option<(isize, ID2D1Device)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Create the shared factories before the first capture so overlay creation is
+/// only windows + swap chains. Safe to call repeatedly.
+pub fn prewarm() {
+    let _ = d2d_factory();
+    let _ = dwrite_factory();
+}
+
+/// Drop the cached Direct2D device; the capture layer calls this when it drops
+/// its D3D devices, so a stale device never keeps the GPU alive.
+pub fn reset_device_cache() {
+    D2D_DEVICE.with(|slot| slot.borrow_mut().take());
+}
+
+fn d2d_factory() -> Result<ID2D1Factory1, String> {
+    if let Some(factory) = D2D_FACTORY.with(|slot| slot.borrow().clone()) {
+        return Ok(factory);
+    }
+    let opts = D2D1_FACTORY_OPTIONS::default();
+    let factory: ID2D1Factory1 =
+        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&opts as *const _)) }
+            .map_err(|e| e.to_string())?;
+    D2D_FACTORY.with(|slot| *slot.borrow_mut() = Some(factory.clone()));
+    Ok(factory)
+}
+
+fn d2d_device_for(dxgi: &IDXGIDevice) -> Result<ID2D1Device, String> {
+    let key = dxgi.as_raw() as isize;
+    if let Some((cached_key, device)) = D2D_DEVICE.with(|slot| slot.borrow().clone()) {
+        if cached_key == key {
+            return Ok(device);
+        }
+    }
+    let device = unsafe { d2d_factory()?.CreateDevice(dxgi) }
+        .map_err(|e| format!("D2D CreateDevice: {e}"))?;
+    D2D_DEVICE.with(|slot| *slot.borrow_mut() = Some((key, device.clone())));
+    Ok(device)
+}
+
+fn dwrite_factory() -> Result<IDWriteFactory, String> {
+    if let Some(factory) = DW_FACTORY.with(|slot| slot.borrow().clone()) {
+        return Ok(factory);
+    }
+    let factory: IDWriteFactory =
+        unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }.map_err(|e| e.to_string())?;
+    DW_FACTORY.with(|slot| *slot.borrow_mut() = Some(factory.clone()));
+    Ok(factory)
+}
+
 pub fn set_editor_diagnostics(gpu_probe: bool, evidence_capture: bool) {
     GPU_PROBE.store(gpu_probe, Ordering::Relaxed);
     EVIDENCE_CAPTURE.store(evidence_capture, Ordering::Relaxed);
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PositionAid {
+    pub cursor: POINT,
+    pub rgb: [u8; 3],
+    pub decimal: bool,
+}
+
+impl PositionAid {
+    pub fn color(self) -> String {
+        let [r, g, b] = self.rgb;
+        if self.decimal {
+            format!("RGB({r}, {g}, {b})")
+        } else {
+            format!("#{r:02X}{g:02X}{b:02X}")
+        }
+    }
 }
 
 pub struct OverlayHost {
@@ -65,6 +148,14 @@ pub struct OverlayHost {
     pub frame_times_ms: Arc<Mutex<Vec<f64>>>,
     pub last_present_qpc: i64,
     pub uploads: Vec<FreezeUpload>,
+    visible_windows: Vec<(HWND, RECT)>,
+    automation: Option<element::Probe>,
+    mode: DetectionMode,
+    element_path: Vec<RECT>,
+    element_parent: usize,
+    last_request: Option<(isize, POINT)>,
+    hover: Option<HoverTarget>,
+    pub aid: Option<PositionAid>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -97,11 +188,70 @@ pub struct OverlayWindow {
     interactive_editor: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum HoverTarget {
+    Element(RECT),
+    Window(RECT),
+    Monitor(RECT),
+}
+
+impl HoverTarget {
+    fn bounds(self) -> NormRect {
+        let (Self::Window(rect) | Self::Monitor(rect) | Self::Element(rect)) = self;
+        NormRect::from_points(rect.left, rect.top, rect.right, rect.bottom)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DetectionMode {
+    Off,
+    #[default]
+    Window,
+    Element,
+}
+
+fn inside(rect: RECT, point: POINT) -> bool {
+    point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom
+}
+
+fn hovered_target(
+    cursor: POINT,
+    whole_screen: bool,
+    windows: impl Iterator<Item = RECT>,
+    monitors: impl Iterator<Item = RECT>,
+) -> Option<HoverTarget> {
+    let contains = |rect: &RECT| {
+        cursor.x >= rect.left
+            && cursor.x < rect.right
+            && cursor.y >= rect.top
+            && cursor.y < rect.bottom
+    };
+    if !whole_screen {
+        if let Some(rect) = windows.into_iter().find(contains) {
+            return Some(HoverTarget::Window(rect));
+        }
+    }
+    monitors
+        .into_iter()
+        .find(contains)
+        .map(HoverTarget::Monitor)
+}
+
+fn left_click_slop(sel: &SelectionModel, cursor: POINT) -> bool {
+    (cursor.x - sel.drag_origin_x)
+        .abs()
+        .max((cursor.y - sel.drag_origin_y).abs())
+        <= 3
+}
+
 struct Shared {
     selection: Arc<Mutex<SelectionModel>>,
     done: Arc<Mutex<OverlayResult>>,
     bounds: RECT,
     interactive_editor: bool,
+    free_drag: bool,
+    paused_resize: Option<HitZone>,
+    original_rect: Option<NormRect>,
 }
 
 static mut HOST_PTR: usize = 0;
@@ -148,8 +298,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             let mut sel = shared.selection.lock().unwrap();
             let zone = sel.hit_test(pt.x, pt.y);
             if sel.rect.is_some() && zone != HitZone::None {
+                shared.original_rect = sel.rect;
+                shared.paused_resize = None;
                 sel.begin_adjust(pt.x, pt.y, zone);
             } else if !shared.interactive_editor || sel.rect.is_none() {
+                shared.free_drag = false;
+                shared.original_rect = None;
+                shared.paused_resize = None;
                 sel.begin_create(pt.x, pt.y);
             }
             let dragging = sel.dragging;
@@ -165,28 +320,56 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             if ud.is_null() {
                 return LRESULT(0);
             }
-            let shared = &*ud;
+            let shared = &mut *ud;
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            {
-                let mut sel = shared.selection.lock().unwrap();
-                if sel.dragging {
-                    sel.update_pointer(pt.x, pt.y, shared.bounds);
-                    drop(sel);
-                    request_repaint_all();
+            let mut sel = shared.selection.lock().unwrap();
+            if sel.dragging {
+                if shared.interactive_editor && sel.mode == DragMode::Creating {
+                    shared.free_drag |= !left_click_slop(&sel, pt);
+                    if !shared.free_drag {
+                        return LRESULT(0);
+                    }
                 }
+                update_drag(
+                    &mut sel,
+                    &mut shared.paused_resize,
+                    pt,
+                    shared.bounds,
+                    shared.interactive_editor,
+                );
+                drop(sel);
+                request_repaint_all();
+            } else if shared.interactive_editor && sel.rect.is_none() {
+                drop(sel);
+                update_hover(pt);
             }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
             let ud = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Shared;
             if !ud.is_null() {
-                let shared = &*ud;
+                let shared = &mut *ud;
                 let mut sel = shared.selection.lock().unwrap();
                 if shared.interactive_editor && sel.dragging {
                     let mut pt = POINT::default();
                     if GetCursorPos(&mut pt).is_ok() {
-                        sel.update_pointer(pt.x, pt.y, shared.bounds);
+                        update_drag(
+                            &mut sel,
+                            &mut shared.paused_resize,
+                            pt,
+                            shared.bounds,
+                            shared.interactive_editor,
+                        );
+                        if sel.mode == DragMode::Creating
+                            && !shared.free_drag
+                            && left_click_slop(&sel, pt)
+                        {
+                            sel.rect = (HOST_PTR as *const OverlayHost)
+                                .as_ref()
+                                .and_then(|host| host.target_at(pt))
+                                .map(HoverTarget::bounds);
+                        }
                     }
                     if sel.rect.is_some_and(|r| r.area() == 0) {
                         sel.rect = if sel.mode == DragMode::Creating {
@@ -210,11 +393,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
             if !ud.is_null() && (*ud).interactive_editor {
                 let mut sel = (*ud).selection.lock().unwrap();
                 if sel.dragging {
-                    sel.rect = if sel.mode == DragMode::Creating {
-                        None
-                    } else {
-                        Some(sel.start_rect)
-                    };
+                    sel.rect = (*ud).original_rect;
                     sel.end_drag();
                 }
                 drop(sel);
@@ -224,6 +403,35 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, w, l)
+        }
+        element::FOUND => {
+            if let Some(host) = (HOST_PTR as *mut OverlayHost).as_mut() {
+                host.receive_elements();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            if let Some(host) = (HOST_PTR as *mut OverlayHost).as_mut() {
+                let direction = ((w.0 >> 16) as i16).signum();
+                host.move_element_level(direction);
+            }
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_KEYUP if w.0 == VK_SHIFT.0 as usize => {
+            let ud = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Shared;
+            if let Some(shared) = ud.as_ref() {
+                let can_hover = {
+                    let selection = shared.selection.lock().unwrap();
+                    selection.rect.is_none() && !selection.dragging
+                };
+                if shared.interactive_editor && can_hover {
+                    let mut cursor = POINT::default();
+                    if GetCursorPos(&mut cursor).is_ok() {
+                        update_hover(cursor);
+                    }
+                }
+            }
+            LRESULT(0)
         }
         WM_KEYDOWN => {
             let vk = w.0 as i32;
@@ -266,6 +474,120 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -
     }
 }
 
+fn collect_visible_windows(bounds: RECT) -> Vec<(HWND, RECT)> {
+    use windows::core::BOOL;
+    use windows::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetShellWindow, GetWindowRect, IsIconic, IsWindowVisible,
+    };
+    struct Scan {
+        bounds: RECT,
+        windows: Vec<(HWND, RECT)>,
+    }
+    unsafe extern "system" fn each(hwnd: HWND, state: LPARAM) -> BOOL {
+        let scan = &mut *(state.0 as *mut Scan);
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || hwnd == GetShellWindow()
+        {
+            return BOOL(1);
+        }
+        let mut class = [0; 64];
+        let length = GetClassNameW(hwnd, &mut class);
+        if length > 0
+            && [
+                "Progman",
+                "WorkerW",
+                "Shell_TrayWnd",
+                "Shell_SecondaryTrayWnd",
+            ]
+            .iter()
+            .any(|name| {
+                class[..length as usize]
+                    .iter()
+                    .copied()
+                    .eq(name.encode_utf16())
+            })
+        {
+            return BOOL(1);
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&mut cloaked as *mut u32).cast(), 4);
+        if cloaked != 0 {
+            return BOOL(1);
+        }
+        let mut rect = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+        .is_err()
+            && GetWindowRect(hwnd, &mut rect).is_err()
+        {
+            return BOOL(1);
+        }
+        if let Some(rect) = crate::coordinate::intersect_rect(rect, scan.bounds) {
+            scan.windows.push((hwnd, rect));
+        }
+        BOOL(1)
+    }
+    let mut scan = Scan {
+        bounds,
+        windows: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM((&mut scan as *mut Scan) as isize));
+    }
+    scan.windows
+}
+
+unsafe fn update_drag(
+    selection: &mut SelectionModel,
+    paused_resize: &mut Option<HitZone>,
+    cursor: POINT,
+    bounds: RECT,
+    interactive: bool,
+) {
+    if !interactive {
+        selection.update_pointer(cursor.x, cursor.y, bounds);
+        return;
+    }
+    let space = GetKeyState(i32::from(VK_SPACE.0)) < 0;
+    let next = if space {
+        if let DragMode::Resizing(zone) = selection.mode {
+            *paused_resize = Some(zone);
+            Some(HitZone::Inside)
+        } else {
+            None
+        }
+    } else {
+        paused_resize.take()
+    };
+    if let Some(zone) = next {
+        selection.begin_adjust(cursor.x, cursor.y, zone);
+    }
+    selection.update_precise_pointer(
+        cursor.x,
+        cursor.y,
+        bounds,
+        GetKeyState(i32::from(VK_SHIFT.0)) < 0,
+        GetKeyState(i32::from(VK_MENU.0)) < 0,
+    );
+}
+
+unsafe fn update_hover(cursor: POINT) {
+    if let Some(host) = (HOST_PTR as *mut OverlayHost).as_mut() {
+        host.request_elements(cursor);
+        let target = host.target_at(cursor);
+        if target != host.hover {
+            host.hover = target;
+            let _ = host.present_all();
+        }
+    }
+}
+
 fn request_repaint_all() {
     let host = unsafe { HOST_PTR as *mut OverlayHost };
     if host.is_null() {
@@ -287,6 +609,11 @@ impl OverlayHost {
         interactive_editor: bool,
     ) -> Result<Box<Self>, String> {
         register_class()?;
+        let visible_windows = if interactive_editor {
+            collect_visible_windows(bounds)
+        } else {
+            Vec::new()
+        };
         let selection = Arc::new(Mutex::new(SelectionModel::default()));
         let done = Arc::new(Mutex::new(OverlayResult::default()));
         let mut windows = Vec::new();
@@ -315,7 +642,7 @@ impl OverlayHost {
             pixel_parameters: w.upload.pixel_parameters.clone(),
         }));
 
-        let host = Box::new(Self {
+        let mut host = Box::new(Self {
             windows,
             selection,
             desktop_bounds: bounds,
@@ -323,6 +650,14 @@ impl OverlayHost {
             frame_times_ms: Arc::new(Mutex::new(Vec::new())),
             last_present_qpc: 0,
             uploads,
+            visible_windows,
+            hover: None,
+            aid: None,
+            automation: None,
+            mode: DetectionMode::Window,
+            element_path: Vec::new(),
+            element_parent: 0,
+            last_request: None,
         });
         for window in &host.windows {
             unsafe {
@@ -339,14 +674,217 @@ impl OverlayHost {
                 let _ = ShowWindow(window.hwnd, SW_SHOW);
             }
         }
+        if interactive_editor {
+            host.refresh_window_hint();
+        }
         Ok(host)
+    }
+
+    fn target_at(&self, pt: POINT) -> Option<HoverTarget> {
+        let whole_screen = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+        if whole_screen {
+            return hovered_target(
+                pt,
+                true,
+                std::iter::empty(),
+                self.windows.iter().map(|w| w.desktop),
+            );
+        }
+        if self.mode == DetectionMode::Off {
+            return None;
+        }
+        if self.mode == DetectionMode::Element
+            && self.element_path.last().is_some_and(|r| inside(*r, pt))
+        {
+            let index = self.element_path.len() - 1 - self.element_parent;
+            let rect = self.element_path[index];
+            if index == 0 {
+                return Some(HoverTarget::Window(rect));
+            }
+            if let Some(rect) = crate::coordinate::intersect_rect(rect, self.desktop_bounds) {
+                return Some(HoverTarget::Element(rect));
+            }
+        }
+        hovered_target(
+            pt,
+            false,
+            self.visible_windows.iter().map(|&(_, rect)| rect),
+            self.windows.iter().map(|w| w.desktop),
+        )
+    }
+
+    pub fn detection_mode(&self) -> DetectionMode {
+        self.mode
+    }
+
+    pub fn set_detection(&mut self, mode: DetectionMode) {
+        self.mode = mode;
+        self.element_path.clear();
+        self.element_parent = 0;
+        self.last_request = None;
+        if mode == DetectionMode::Element && self.automation.is_none() {
+            self.automation = element::start();
+        }
+        self.refresh_window_hint();
+    }
+
+    fn request_elements(&mut self, cursor: POINT) {
+        if self.mode != DetectionMode::Element {
+            return;
+        }
+        let next = self
+            .visible_windows
+            .iter()
+            .find(|&&(_, rect)| inside(rect, cursor))
+            .copied();
+        let Some((window, bounds)) = next else {
+            self.element_path.clear();
+            self.element_parent = 0;
+            self.last_request = None;
+            return;
+        };
+        if self
+            .element_path
+            .last()
+            .is_some_and(|rect| !inside(*rect, cursor))
+            || self
+                .last_request
+                .is_some_and(|(last, _)| last != window.0 as isize)
+        {
+            self.element_path.clear();
+            self.element_parent = 0;
+        }
+        if self.last_request == Some((window.0 as isize, cursor)) {
+            return;
+        }
+        if let (Some(probe), Some(overlay)) = (
+            &self.automation,
+            self.windows.iter().find(|w| inside(w.desktop, cursor)),
+        ) {
+            let request = element::Request {
+                window: window.0 as isize,
+                notify: overlay.hwnd.0 as isize,
+                point: cursor,
+                bounds,
+            };
+            if probe.requests.try_send(request).is_ok() {
+                self.last_request = Some((request.window, cursor));
+            }
+        }
+    }
+
+    unsafe fn receive_elements(&mut self) {
+        let mut cursor = POINT::default();
+        if GetCursorPos(&mut cursor).is_err() {
+            return;
+        }
+        let can_hover = {
+            let selection = self.selection.lock().unwrap();
+            selection.rect.is_none() && !selection.dragging
+        };
+        if let Some(probe) = &self.automation {
+            for (request, path) in probe.results.try_iter() {
+                if self.mode == DetectionMode::Element && can_hover && request.point == cursor {
+                    if path != self.element_path {
+                        self.element_path = path;
+                        self.element_parent = 0;
+                    }
+                }
+            }
+        }
+        if can_hover {
+            self.request_elements(cursor);
+            let candidate = self.target_at(cursor);
+            if candidate != self.hover {
+                self.hover = candidate;
+                let _ = self.present_all();
+            }
+        }
+    }
+
+    unsafe fn move_element_level(&mut self, direction: i16) {
+        let can_hover = {
+            let selection = self.selection.lock().unwrap();
+            selection.rect.is_none() && !selection.dragging
+        };
+        if can_hover && self.mode == DetectionMode::Element && !self.element_path.is_empty() {
+            self.element_parent = if direction > 0 {
+                (self.element_parent + 1).min(self.element_path.len() - 1)
+            } else {
+                self.element_parent.saturating_sub(1)
+            };
+            let mut cursor = POINT::default();
+            if GetCursorPos(&mut cursor).is_ok() {
+                self.hover = self.target_at(cursor);
+                let _ = self.present_all();
+            }
+        }
+    }
+
+    pub fn replace_frozen(&mut self, outputs: &[FrozenOutput]) -> Result<(), String> {
+        if outputs.len() != self.windows.len() {
+            return Err("显示器布局已变化，请重新截图。".into());
+        }
+        let mut bitmaps = Vec::with_capacity(self.windows.len());
+        for window in &self.windows {
+            let output = outputs
+                .iter()
+                .find(|output| output.desktop == window.desktop)
+                .ok_or("显示器布局已变化，请重新截图。")?;
+            let (frame, _) =
+                crate::readback::readback_region(output, 0, 0, window.width, window.height)?;
+            let props = D2D1_BITMAP_PROPERTIES1 {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+                ..Default::default()
+            };
+            let bitmap = unsafe {
+                window.dc.CreateBitmap(
+                    D2D_SIZE_U {
+                        width: window.width,
+                        height: window.height,
+                    },
+                    Some(frame.pixels.as_ptr().cast()),
+                    frame.stride,
+                    &props,
+                )
+            }
+            .map_err(|e| e.to_string())?;
+            bitmaps.push(bitmap);
+        }
+        for (window, bitmap) in self.windows.iter_mut().zip(bitmaps) {
+            window.freeze_bmp = bitmap;
+        }
+        Ok(())
+    }
+
+    pub fn refresh_window_hint(&mut self) {
+        let mut cursor = POINT::default();
+        if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+            self.request_elements(cursor);
+            self.hover = self.target_at(cursor);
+        }
     }
 
     pub fn present_all(&mut self) -> Result<f64, String> {
         let t0 = qpc();
-        let sel = self.selection.lock().unwrap().clone();
+        let mut sel = self.selection.lock().unwrap().clone();
+        let waiting_for_drag =
+            sel.mode == DragMode::Creating && sel.rect.is_some_and(|rect| rect.area() == 0);
+        let hover = if (sel.rect.is_none() && !sel.dragging) || waiting_for_drag {
+            self.hover
+        } else {
+            None
+        };
+        if let Some(target) = hover {
+            sel.rect = Some(target.bounds());
+        }
         for w in &mut self.windows {
-            w.draw(&sel)?;
+            w.draw(&sel, hover, self.aid)?;
         }
         let freq = crate::timing::qpc_freq();
         let dt = crate::timing::qpc_ms(t0, qpc(), freq);
@@ -423,13 +961,7 @@ impl OverlayWindow {
             let guard = OverlayHwnd(hwnd);
 
             let dxgi_device: IDXGIDevice = fo.device.cast().map_err(|e| e.to_string())?;
-            let opts = D2D1_FACTORY_OPTIONS::default();
-            let factory: ID2D1Factory1 =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, Some(&opts as *const _))
-                    .map_err(|e| e.to_string())?;
-            let d2d_device: ID2D1Device = factory
-                .CreateDevice(&dxgi_device)
-                .map_err(|e| format!("D2D CreateDevice: {e}"))?;
+            let d2d_device = d2d_device_for(&dxgi_device)?;
             let dc: ID2D1DeviceContext = d2d_device
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
                 .map_err(|e| e.to_string())?;
@@ -550,6 +1082,9 @@ impl OverlayWindow {
                 done,
                 bounds,
                 interactive_editor,
+                free_drag: false,
+                paused_resize: None,
+                original_rect: None,
             });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(shared) as isize);
 
@@ -570,7 +1105,129 @@ impl OverlayWindow {
         }
     }
 
-    fn draw(&mut self, sel: &SelectionModel) -> Result<(), String> {
+    unsafe fn draw_position_aid(
+        &self,
+        aid: PositionAid,
+        selection: Option<NormRect>,
+    ) -> Result<(), String> {
+        let x = (aid.cursor.x - self.desktop.left) as f32;
+        let y = (aid.cursor.y - self.desktop.top) as f32;
+        let (w, h) = (self.width as f32, self.height as f32);
+        if w < 230.0 || h < 175.0 {
+            return Ok(());
+        }
+        let blue = self
+            .dc
+            .CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.28,
+                    g: 0.68,
+                    b: 1.0,
+                    a: 0.85,
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let white = self
+            .dc
+            .CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 1.0,
+                    g: 1.0,
+                    b: 1.0,
+                    a: 1.0,
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let dark = self
+            .dc
+            .CreateSolidColorBrush(
+                &D2D1_COLOR_F {
+                    r: 0.09,
+                    g: 0.11,
+                    b: 0.15,
+                    a: 0.97,
+                },
+                None,
+            )
+            .map_err(|e| e.to_string())?;
+        let rect = |left, top, right, bottom| D2D_RECT_F {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        self.dc.FillRectangle(&rect(x, 0.0, x + 1.0, h), &blue);
+        self.dc.FillRectangle(&rect(0.0, y, w, y + 1.0), &blue);
+        if let Some(selection) = selection {
+            let l = (selection.left - self.desktop.left) as f32;
+            let t = (selection.top - self.desktop.top) as f32;
+            let r = (selection.right - self.desktop.left) as f32;
+            let b = (selection.bottom - self.desktop.top) as f32;
+            for fraction in [1.0 / 3.0, 2.0 / 3.0] {
+                let x = l + (r - l) * fraction;
+                let y = t + (b - t) * fraction;
+                self.dc.FillRectangle(&rect(x, t, x + 1.0, b), &blue);
+                self.dc.FillRectangle(&rect(l, y, r, y + 1.0), &blue);
+            }
+        }
+        let left = (if x + 228.0 < w { x + 18.0 } else { x - 228.0 }).clamp(0.0, w - 210.0);
+        let top = (if y + 168.0 < h { y + 18.0 } else { y - 155.0 }).clamp(0.0, h - 151.0);
+        self.dc
+            .FillRectangle(&rect(left, top, left + 210.0, top + 151.0), &dark);
+        let gx = left + 7.0;
+        let gy = top + 7.0;
+        let tx = (x - 6.0).clamp(0.0, w - 13.0);
+        let ty = (y - 5.0).clamp(0.0, h - 11.0);
+        let dest = rect(gx, gy, gx + 195.0, gy + 110.0);
+        self.dc.DrawBitmap(
+            &self.freeze_bmp,
+            Some(&dest),
+            1.0,
+            D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+            Some(&rect(tx, ty, tx + 13.0, ty + 11.0)),
+            None,
+        );
+        for i in 0..=13 {
+            let x = gx + i as f32 * 15.0;
+            self.dc
+                .FillRectangle(&rect(x, gy, x + 0.5, gy + 110.0), &dark);
+        }
+        for i in 0..=11 {
+            let y = gy + i as f32 * 10.0;
+            self.dc
+                .FillRectangle(&rect(gx, y, gx + 195.0, y + 0.5), &dark);
+        }
+        let selected = rect(
+            gx + (x - tx) * 15.0,
+            gy + (y - ty) * 10.0,
+            gx + (x - tx + 1.0) * 15.0,
+            gy + (y - ty + 1.0) * 10.0,
+        );
+        self.dc.DrawRectangle(&selected, &blue, 2.0, None);
+        if let Ok(format) = make_text_format() {
+            let text: Vec<u16> = format!("{}, {}   {}", aid.cursor.x, aid.cursor.y, aid.color())
+                .encode_utf16()
+                .collect();
+            self.dc.DrawText(
+                &text,
+                &format,
+                &rect(left + 8.0, top + 121.0, left + 209.0, top + 147.0),
+                &white,
+                Default::default(),
+                Default::default(),
+            );
+        }
+        Ok(())
+    }
+
+    fn draw(
+        &mut self,
+        sel: &SelectionModel,
+        hover: Option<HoverTarget>,
+        aid: Option<PositionAid>,
+    ) -> Result<(), String> {
         unsafe {
             self.dc.BeginDraw();
             // Freeze desktop
@@ -642,60 +1299,78 @@ impl OverlayWindow {
                         None,
                     )
                     .map_err(|e| e.to_string())?;
+                let whole_screen = matches!(hover, Some(HoverTarget::Monitor(_)));
+                let (left, top, right, bottom) = if whole_screen {
+                    (lx0 + 2.0, ly0 + 2.0, lx1 - 2.0, ly1 - 2.0)
+                } else {
+                    (lx0, ly0, lx1, ly1)
+                };
                 self.dc.DrawRectangle(
                     &D2D_RECT_F {
-                        left: lx0,
-                        top: ly0,
-                        right: lx1,
-                        bottom: ly1,
+                        left,
+                        top,
+                        right,
+                        bottom,
                     },
                     &border,
-                    if self.interactive_editor { 1.5 } else { 2.0 },
+                    if hover.is_some() || !self.interactive_editor {
+                        2.0
+                    } else {
+                        1.5
+                    },
                     None,
                 );
-                // Handles
-                let hs = if self.interactive_editor { 3.5 } else { 5.0 };
-                let handle = if self.interactive_editor {
-                    self.dc
-                        .CreateSolidColorBrush(
-                            &D2D1_COLOR_F {
-                                r: 0.96,
-                                g: 0.98,
-                                b: 1.0,
-                                a: 1.0,
+                if hover.is_none() {
+                    // Handles
+                    let hs = if self.interactive_editor { 3.5 } else { 5.0 };
+                    let handle = if self.interactive_editor {
+                        self.dc
+                            .CreateSolidColorBrush(
+                                &D2D1_COLOR_F {
+                                    r: 0.96,
+                                    g: 0.98,
+                                    b: 1.0,
+                                    a: 1.0,
+                                },
+                                None,
+                            )
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        border.clone()
+                    };
+                    let pts = [
+                        (lx0, ly0),
+                        ((lx0 + lx1) / 2.0, ly0),
+                        (lx1, ly0),
+                        (lx0, (ly0 + ly1) / 2.0),
+                        (lx1, (ly0 + ly1) / 2.0),
+                        (lx0, ly1),
+                        ((lx0 + lx1) / 2.0, ly1),
+                        (lx1, ly1),
+                    ];
+                    for (x, y) in pts {
+                        self.dc.FillRectangle(
+                            &D2D_RECT_F {
+                                left: x - hs,
+                                top: y - hs,
+                                right: x + hs,
+                                bottom: y + hs,
                             },
-                            None,
-                        )
-                        .map_err(|e| e.to_string())?
-                } else {
-                    border.clone()
-                };
-                let pts = [
-                    (lx0, ly0),
-                    ((lx0 + lx1) / 2.0, ly0),
-                    (lx1, ly0),
-                    (lx0, (ly0 + ly1) / 2.0),
-                    (lx1, (ly0 + ly1) / 2.0),
-                    (lx0, ly1),
-                    ((lx0 + lx1) / 2.0, ly1),
-                    (lx1, ly1),
-                ];
-                for (x, y) in pts {
-                    self.dc.FillRectangle(
-                        &D2D_RECT_F {
-                            left: x - hs,
-                            top: y - hs,
-                            right: x + hs,
-                            bottom: y + hs,
-                        },
-                        &handle,
-                    );
+                            &handle,
+                        );
+                    }
                 }
 
                 // Anchor the size to the monitor containing the selection origin.
                 if lx0 >= 0.0 && lx0 < w && ly0 >= 0.0 && ly0 < h {
                     if let Ok(txt) = make_text_format() {
-                        let label = format!("{} × {}", r.width(), r.height());
+                        let kind = match hover {
+                            Some(HoverTarget::Window(_)) => "窗口 · ",
+                            Some(HoverTarget::Element(_)) => "控件 · ",
+                            Some(HoverTarget::Monitor(_)) => "整屏 · ",
+                            None => "",
+                        };
+                        let label = format!("{kind}{} × {}", r.width(), r.height());
                         let wide: Vec<u16> =
                             label.encode_utf16().chain(std::iter::once(0)).collect();
                         let white: ID2D1SolidColorBrush = self
@@ -711,7 +1386,10 @@ impl OverlayWindow {
                             )
                             .map_err(|e| e.to_string())?;
                         let text_bounds = if self.interactive_editor {
-                            let badge_width = (label.chars().count() as f32 * 9.0 + 18.0).min(w);
+                            let badge_width = (label.chars().count() as f32 * 9.0
+                                + 18.0
+                                + if hover.is_some() { 12.0 } else { 0.0 })
+                            .min(w);
                             let left = lx0.clamp(0.0, w - badge_width);
                             let top = if ly0 >= 32.0 {
                                 ly0 - 30.0
@@ -813,6 +1491,9 @@ impl OverlayWindow {
                 }
             }
 
+            if let Some(aid) = aid.filter(|aid| inside(self.desktop, aid.cursor)) {
+                self.draw_position_aid(aid, sel.rect)?;
+            }
             self.dc.EndDraw(None, None).map_err(|e| e.to_string())?;
             let hr = self.swap.Present(1, DXGI_PRESENT(0));
             if hr.is_err() {
@@ -909,8 +1590,7 @@ unsafe fn probe_frozen_surface(
 
 fn make_text_format() -> Result<IDWriteTextFormat, String> {
     unsafe {
-        let factory: IDWriteFactory =
-            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).map_err(|e| e.to_string())?;
+        let factory = dwrite_factory()?;
         let fmt = factory
             .CreateTextFormat(
                 windows::core::w!("Segoe UI"),
@@ -943,4 +1623,51 @@ fn register_class() -> Result<(), String> {
         let _ = RegisterClassW(&wc);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod hover_tests {
+    use super::*;
+
+    #[test]
+    fn topmost_window_wins_and_empty_desktop_uses_its_monitor() {
+        let left = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        let right = RECT {
+            left: 0,
+            top: 0,
+            right: 2560,
+            bottom: 1440,
+        };
+        let rear = RECT {
+            left: -600,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        let front = RECT {
+            left: 100,
+            top: 100,
+            right: 600,
+            bottom: 500,
+        };
+        let at = |x, y, screen| {
+            hovered_target(
+                POINT { x, y },
+                screen,
+                [front, rear].into_iter(),
+                [left, right].into_iter(),
+            )
+        };
+        assert_eq!(at(200, 200, false), Some(HoverTarget::Window(front)));
+        assert_eq!(at(600, 200, false), Some(HoverTarget::Window(rear)));
+        assert_eq!(at(-1000, 200, false), Some(HoverTarget::Monitor(left)));
+        assert_eq!(at(200, 200, true), Some(HoverTarget::Monitor(right)));
+        assert_eq!(at(0, 800, false), Some(HoverTarget::Monitor(right)));
+        assert_eq!(at(-1, 1400, false), None);
+    }
 }

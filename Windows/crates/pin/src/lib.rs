@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+pub mod action;
 pub mod capture;
 pub mod lifecycle;
 pub mod metrics;

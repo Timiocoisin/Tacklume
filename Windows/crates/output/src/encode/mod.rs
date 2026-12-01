@@ -23,7 +23,9 @@ use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, STATFLAG_DEFAULT, STATSTG, STREAM_SEEK_SET,
 };
 use windows::Win32::System::Ole::PROPBAG2_TYPE_DATA;
-use windows::Win32::System::Variant::{VariantClear, VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VT_R4};
+use windows::Win32::System::Variant::{
+    VariantClear, VARENUM, VARIANT, VARIANT_0, VARIANT_0_0, VT_R4,
+};
 
 use crate::image::OwnedImage;
 use crate::timing::{qpc, qpc_freq, qpc_ms};
@@ -36,9 +38,7 @@ impl ComGuard {
     pub fn new() -> Result<Self, String> {
         let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
         let need = hr.is_ok();
-        Ok(Self {
-            need_uninit: need,
-        })
+        Ok(Self { need_uninit: need })
     }
 }
 
@@ -199,9 +199,7 @@ fn encode_to_stream(
             let _ = set_jpeg_quality(bag, opts.jpeg_quality.clamp(0.05, 1.0));
         }
         unsafe {
-            frame
-                .Initialize(bag.as_ref())
-                .map_err(|e| e.to_string())?;
+            frame.Initialize(bag.as_ref()).map_err(|e| e.to_string())?;
         }
     } else {
         unsafe {
@@ -231,9 +229,7 @@ fn encode_to_stream(
     stats.convert_ms += qpc_ms(t_cv, qpc(), qpc_freq());
 
     unsafe {
-        frame
-            .SetPixelFormat(&mut pf)
-            .map_err(|e| e.to_string())?;
+        frame.SetPixelFormat(&mut pf).map_err(|e| e.to_string())?;
         frame
             .WritePixels(img.height, stride, &pixels)
             .map_err(|e| format!("WritePixels: {e}"))?;
@@ -244,7 +240,10 @@ fn encode_to_stream(
     Ok(())
 }
 
-pub fn encode_bytes(img: &OwnedImage, opts: &EncodeOptions) -> Result<(Vec<u8>, EncodeStats), String> {
+pub fn encode_bytes(
+    img: &OwnedImage,
+    opts: &EncodeOptions,
+) -> Result<(Vec<u8>, EncodeStats), String> {
     let _com = ComGuard::new()?;
     let mut stats = EncodeStats::default();
     let t_all = qpc();
@@ -267,7 +266,11 @@ pub fn encode_bytes(img: &OwnedImage, opts: &EncodeOptions) -> Result<(Vec<u8>, 
     let mut read = 0u32;
     unsafe {
         stream
-            .Read(buf.as_mut_ptr() as *mut _, buf.len() as u32, Some(&mut read))
+            .Read(
+                buf.as_mut_ptr() as *mut _,
+                buf.len() as u32,
+                Some(&mut read),
+            )
             .ok()
             .map_err(|e| format!("Read: {e}"))?;
     }
@@ -351,7 +354,11 @@ pub fn decode_png_wh_pixels(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut written = 0u32;
     unsafe {
         stream
-            .Write(png.as_ptr() as *const _, png.len() as u32, Some(&mut written))
+            .Write(
+                png.as_ptr() as *const _,
+                png.len() as u32,
+                Some(&mut written),
+            )
             .ok()
             .map_err(|e| e.to_string())?;
         stream
@@ -382,8 +389,12 @@ pub fn decode_png_wh_pixels(png: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
             )
             .map_err(|e| e.to_string())?;
     }
-    let stride = w * 4;
-    let mut pixels = vec![0u8; (stride * h) as usize];
+    let stride = w.checked_mul(4).ok_or("image stride overflow")?;
+    let length = stride.checked_mul(h).ok_or("image buffer overflow")?;
+    if length == 0 || length > 128 * 1024 * 1024 {
+        return Err("decoded image exceeds the supported size".into());
+    }
+    let mut pixels = vec![0u8; length as usize];
     unsafe {
         converter
             .CopyPixels(ptr::null(), stride, &mut pixels)
