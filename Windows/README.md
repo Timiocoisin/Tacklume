@@ -6,16 +6,17 @@
 
 ## 下载与安装
 
-支持 Windows 10/11 x64。安装版提供开始菜单入口和卸载程序，便携版可直接运行。
+支持 Windows 10/11 x64。安装版默认仅为当前用户安装，提供开始菜单入口和卸载程序。便携版解压或下载后可直接运行。
 
-| 文件 | 用途 |
+| 下载 | 用途 |
 | --- | --- |
-| `Tacklume-1.0.0-Setup-x64.exe` | Windows 安装程序 |
-| `Tacklume.exe` | 免安装便携版 |
+| [Tacklume-2.0.0-Setup-x64.exe][setup] | 四页安装向导，可选择安装路径、桌面快捷方式和安装后启动 |
+| [Tacklume.exe][portable] | 免安装便携版 |
+| [v2.0.0 发布说明][release] | 更新内容和发布文件 |
 
-从 [GitHub Releases](https://github.com/Timiocoisin/Tacklume/releases/tag/v1.0.0) 下载。安装版和便携版尚未进行代码签名。安装或打开便携版后，Tacklume 会驻留系统托盘。按 **Ctrl+Shift+F12** 开始截图，也可以从托盘菜单启动。
+安装包和便携版均未进行代码签名。启动后按 **Ctrl+Shift+F12** 开始截图，也可以从托盘或悬浮球启动。
 
-![操作示意图：框选截图、添加标注、贴图或保存](../docs/images/workflow.png)
+![Tacklume 2.0 四页安装界面设计图](installer/Tacklume-2.0-Installer-Design.png)
 
 ## 功能
 
@@ -30,6 +31,8 @@
 - **序号**：点击连续编号，拖动可附带箭头。支持修改编号、大小、外观和颜色，可移动、删除、撤销及重做。
 - **马赛克与橡皮擦**：用矩形或画笔做像素化、模糊，或局部擦除标注并恢复底图。
 - **桌面贴图**：截图或剪贴板图片均可贴到桌面。支持拖动、滚轮缩放、中键恢复大小、透明度、锁定、鼠标穿透、90° 旋转、快速隐藏以及 Esc 关闭。托盘「贴图管理」可找回隐藏或穿透的贴图。
+- **本地 OCR**：框选后点击「复制文字」图标，使用 Windows OCR 将文字复制到剪贴板。识别语言由 Windows 已安装的语言组件提供，可以在设置中心指定。
+- **设置中心**：管理截图与贴图快捷键、OCR、标注默认值、悬浮球、保存路径与格式，以及开机启动。
 - **输出**：双击选区或按 Enter 复制，中键或 Ctrl + T 贴图，Ctrl + S 另存为，Ctrl + Shift + S 快速保存到上次使用的目录。截图处理在本机完成。
 
 ## 从源码构建
@@ -40,7 +43,13 @@
 .\scripts\build_desktop_release.ps1
 ```
 
-便携版输出到 `dist/Tacklume.exe`。从源码打包安装程序时，先构建便携版，再使用 Inno Setup 编译 `installer/Tacklume.iss`，安装包输出为 `dist/Tacklume-1.0.0-Setup-x64.exe`。
+便携版输出到 `dist/Tacklume.exe`。安装 Inno Setup 6.7 后，在同一目录执行：
+
+```powershell
+ISCC.exe .\installer\Tacklume.iss
+```
+
+安装包输出到 `dist/Tacklume-2.0.0-Setup-x64.exe`。若 `ISCC.exe` 不在 PATH 中，可从 Inno Setup 安装目录运行。
 
 ## 源码布局
 
@@ -53,3 +62,7 @@
 | `crates/output` | 剪贴板与图像编码 |
 
 项目许可证尚待确认。第三方依赖见 [第三方声明](THIRD_PARTY_NOTICES.md)。
+
+[setup]: https://github.com/Timiocoisin/Tacklume/releases/download/v2.0.0/Tacklume-2.0.0-Setup-x64.exe
+[portable]: https://github.com/Timiocoisin/Tacklume/releases/download/v2.0.0/Tacklume.exe
+[release]: https://github.com/Timiocoisin/Tacklume/releases/tag/v2.0.0

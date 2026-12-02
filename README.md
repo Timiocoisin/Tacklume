@@ -4,26 +4,30 @@
 <p align="center"><strong>Capture. Pin. Simplify.</strong></p>
 <p align="center">轻量截图与贴图工具。</p>
 
+## 下载
+
+**Windows 10/11 x64** · [下载 2.0.0 安装包][setup] · [下载便携版][portable] · [版本说明][release]
+
+安装后按 `Ctrl+Shift+F12` 开始截图，或使用系统托盘与桌面悬浮球。安装包提供四步安装界面，可更改安装目录、创建桌面快捷方式，并选择安装完成后是否启动。
+
+![Tacklume 2.0 安装界面设计图：欢迎、安装选项、安装进度和完成](Windows/installer/Tacklume-2.0-Installer-Design.png)
+
+## 功能
+
+- **截图** · 跨屏框选、窗口与控件定位、整屏截图、放大镜取色和纵向长截图。
+- **标注** · 几何图形、直线、箭头、画笔、荧光笔、文字、马赛克、橡皮擦和序号。
+- **贴图** · 把截图或剪贴板图片贴到桌面，支持缩放、旋转、置顶、透明度和贴图管理。
+- **复制文字** · 调用 Windows OCR，在本机识别选区中的文字并复制。
+- **输出** · 复制图像、保存 PNG/JPEG 或贴图，处理在本机完成。
+
 ## 平台
 
-| 目录 | 状态 | 说明 |
+| 平台 | 状态 | 文档 |
 | --- | --- | --- |
-| [Windows](Windows/README.md) | 1.0.0 | Windows 10/11 x64：截图、标注、贴图、复制与 PNG 保存 |
-| [macOS](macOS/README.md) | 开发中 | macOS 14+ 原生客户端，功能与测试进展见验证记录 |
+| Windows | 2.0.0 · Windows 10/11 x64 | [使用说明与构建](Windows/README.md) |
+| macOS | 开发中 · macOS 14+ | [使用说明与验证进展](macOS/README.md) |
 
-两个平台在同一仓库中分别维护源码、构建脚本和安装配置。公共图片位于 `docs/images`。
-
-Windows 1.0.0 的安装包与便携版见 [Releases v1.0.0](https://github.com/Timiocoisin/Tacklume/releases/tag/v1.0.0)。
-
-## Windows 构建
-
-安装 Rust 的 `x86_64-pc-windows-msvc` 工具链、Visual Studio C++ Build Tools 和 Windows SDK 后，在仓库根目录运行：
-
-```powershell
-.\Windows\scripts\build_desktop_release.ps1
-```
-
-便携版输出到 `Windows/dist/Tacklume.exe`，安装包输出为 `Windows/dist/Tacklume-1.0.0-Setup-x64.exe`。完整使用与构建说明见 [Windows 文档](Windows/README.md)。
+两个平台在同一仓库中分别维护。Windows 便携版可通过 `./Windows/scripts/build_desktop_release.ps1` 构建，安装包使用 [Inno Setup 脚本](Windows/installer/Tacklume.iss) 打包。
 
 ## macOS 运行
 
@@ -34,3 +38,7 @@ Windows 1.0.0 的安装包与便携版见 [Releases v1.0.0](https://github.com/T
 ```
 
 使用与构建说明见 [macOS 文档](macOS/README.md)。
+
+[setup]: https://github.com/Timiocoisin/Tacklume/releases/download/v2.0.0/Tacklume-2.0.0-Setup-x64.exe
+[portable]: https://github.com/Timiocoisin/Tacklume/releases/download/v2.0.0/Tacklume.exe
+[release]: https://github.com/Timiocoisin/Tacklume/releases/tag/v2.0.0

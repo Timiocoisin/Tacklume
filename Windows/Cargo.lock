@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "tacklume"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "tacklume-annotations",
  "tacklume-capture",
