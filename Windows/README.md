@@ -6,15 +6,14 @@
 
 ## 下载与安装
 
-支持 Windows 10/11 x64。安装版默认仅为当前用户安装，提供开始菜单入口和卸载程序。便携版解压或下载后可直接运行。
+支持 Windows 10/11 x64。安装版默认仅为当前用户安装，提供开始菜单入口和卸载程序。
 
 | 下载 | 用途 |
 | --- | --- |
 | [Tacklume-2.0.0-Setup-x64.exe][setup] | 四页安装向导，可选择安装路径、桌面快捷方式和安装后启动 |
-| [Tacklume.exe][portable] | 免安装便携版 |
 | [v2.0.0 发布说明][release] | 更新内容和发布文件 |
 
-安装包和便携版均未进行代码签名。启动后按 **Ctrl+Shift+F12** 开始截图，也可以从托盘或悬浮球启动。
+安装包尚未进行代码签名。启动后按 **Ctrl+Shift+F12** 开始截图，也可以从托盘或悬浮球启动。
 
 ![Tacklume 2.0 四页安装界面设计图](installer/Tacklume-2.0-Installer-Design.png)
 
@@ -43,7 +42,7 @@
 .\scripts\build_desktop_release.ps1
 ```
 
-便携版输出到 `dist/Tacklume.exe`。安装 Inno Setup 6.7 后，在同一目录执行：
+编译产物输出到 `dist/Tacklume.exe`。安装 Inno Setup 6.7 后，在同一目录执行：
 
 ```powershell
 ISCC.exe .\installer\Tacklume.iss
@@ -64,5 +63,4 @@ ISCC.exe .\installer\Tacklume.iss
 项目许可证尚待确认。第三方依赖见 [第三方声明](THIRD_PARTY_NOTICES.md)。
 
 [setup]: https://github.com/Timiocoisin/Tacklume/releases/download/v2.0.0/Tacklume-2.0.0-Setup-x64.exe
-[portable]: https://github.com/Timiocoisin/Tacklume/releases/download/v2.0.0/Tacklume.exe
 [release]: https://github.com/Timiocoisin/Tacklume/releases/tag/v2.0.0

@@ -6,7 +6,7 @@
 
 ## 下载
 
-**Windows 10/11 x64** · [下载 2.0.0 安装包][setup] · [下载便携版][portable] · [版本说明][release]
+**Windows 10/11 x64** · [下载 2.0.0 安装包][setup] · [版本说明][release]
 
 安装后按 `Ctrl+Shift+F12` 开始截图，或使用系统托盘与桌面悬浮球。安装包提供四步安装界面，可更改安装目录、创建桌面快捷方式，并选择安装完成后是否启动。
 
@@ -27,7 +27,7 @@
 | Windows | 2.0.0 · Windows 10/11 x64 | [使用说明与构建](Windows/README.md) |
 | macOS | 开发中 · macOS 14+ | [使用说明与验证进展](macOS/README.md) |
 
-两个平台在同一仓库中分别维护。Windows 便携版可通过 `./Windows/scripts/build_desktop_release.ps1` 构建，安装包使用 [Inno Setup 脚本](Windows/installer/Tacklume.iss) 打包。
+两个平台在同一仓库中分别维护。Windows 可通过 `./Windows/scripts/build_desktop_release.ps1` 编译，安装包使用 [Inno Setup 脚本](Windows/installer/Tacklume.iss) 打包。
 
 ## macOS 运行
 
@@ -40,5 +40,4 @@
 使用与构建说明见 [macOS 文档](macOS/README.md)。
 
 [setup]: https://github.com/Timiocoisin/Tacklume/releases/download/v2.0.0/Tacklume-2.0.0-Setup-x64.exe
-[portable]: https://github.com/Timiocoisin/Tacklume/releases/download/v2.0.0/Tacklume.exe
 [release]: https://github.com/Timiocoisin/Tacklume/releases/tag/v2.0.0
